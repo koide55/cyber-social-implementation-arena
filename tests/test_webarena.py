@@ -99,11 +99,11 @@ class ArenaTest(unittest.TestCase):
             item for item in scenarios if item["id"] == "ai_media_interview_basic"
         )
         self.assertIn("request_email", scenario)
-        self.assertIn("中小企業", scenario["request_email"]["subject"])
+        self.assertIn("テレビ特集", scenario["request_email"]["subject"])
 
         payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
         self.assertIn("request_email", payload["scenario"])
-        self.assertIn("まちの仕事研究所", payload["scenario"]["request_email"]["body"])
+        self.assertIn("地方テレビ局 報道部", payload["scenario"]["request_email"]["body"])
 
     def test_session_completes_ten_questions_and_persists_score(self):
         payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
