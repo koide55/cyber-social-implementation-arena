@@ -1,5 +1,10 @@
+.DS_Store
+.env
+*.sqlite3
 __pycache__/
 *.py[cod]
-webarena/*.sqlite3
-.env
-.DS_Store
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+venv/
+.venv/

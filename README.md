@@ -4,6 +4,17 @@
 
 ## 起動
 
+Docker Composeで起動する場合は、次のようにします。学生向けの詳しい手順は `README_STUDENTS.md` を参照してください。
+
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+ブラウザで `http://127.0.0.1:8000` を開きます。
+
+Pythonで直接起動する場合は、次のようにします。
+
 ```bash
 python3 -m webarena.server --host 127.0.0.1 --port 8000
 ```
