@@ -112,6 +112,7 @@ function renderScenarioMeta(scenario) {
     els.scenarioMeta.append(block);
   }
   renderRequestEmail(scenario.request_email);
+  renderPlayerInstructions(scenario.player_instructions);
 }
 
 function requestEmailSubject(requestEmail) {
@@ -152,6 +153,27 @@ function renderRequestEmail(requestEmail) {
     bodyEl.textContent = body;
     content.append(bodyEl);
   }
+  details.append(content);
+  els.scenarioMeta.append(details);
+}
+
+function renderPlayerInstructions(instructions) {
+  const text = String(instructions || "").trim();
+  if (!text) return;
+
+  const details = document.createElement("details");
+  details.className = "request-email player-instructions";
+
+  const summary = document.createElement("summary");
+  summary.textContent = "プレイヤ向け指示";
+  details.append(summary);
+
+  const content = document.createElement("div");
+  content.className = "request-email-body";
+  const bodyEl = document.createElement("pre");
+  bodyEl.className = "request-email-text";
+  bodyEl.textContent = text;
+  content.append(bodyEl);
   details.append(content);
   els.scenarioMeta.append(details);
 }

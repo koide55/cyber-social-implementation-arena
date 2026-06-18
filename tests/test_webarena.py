@@ -105,6 +105,18 @@ class ArenaTest(unittest.TestCase):
         self.assertIn("request_email", payload["scenario"])
         self.assertIn("地方テレビ局 報道部", payload["scenario"]["request_email"]["body"])
 
+    def test_scenario_payloads_include_player_instructions(self):
+        scenarios = server.list_scenarios(db_path=self.db_path)
+        scenario = next(
+            item for item in scenarios if item["id"] == "ai_media_interview_basic"
+        )
+        self.assertIn("player_instructions", scenario)
+        self.assertIn("入力してよい情報", scenario["player_instructions"])
+
+        payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
+        self.assertIn("player_instructions", payload["scenario"])
+        self.assertIn("3行程度", payload["scenario"]["player_instructions"])
+
     def test_session_completes_ten_questions_and_persists_score(self):
         payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
         session_id = payload["session"]["id"]
