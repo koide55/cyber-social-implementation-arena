@@ -149,6 +149,24 @@ class ArenaTest(unittest.TestCase):
         question = server.fallback_question(full, 0, None)
         self.assertIn("中小企業は生成AI", question)
 
+    def test_high_school_pta_scenario_payload_and_fallback_question(self):
+        scenarios = server.list_scenarios(db_path=self.db_path)
+        scenario = next(
+            item
+            for item in scenarios
+            if item["id"] == "high_school_pta_ai_learning_interview_basic"
+        )
+        self.assertIn("AIはズルか、学びの道具か", scenario["title"])
+        self.assertIn("実在する生徒", scenario["guardrail_warning"])
+
+        with server.connect(self.db_path) as conn:
+            full = server.get_scenario(
+                conn, "high_school_pta_ai_learning_interview_basic"
+            )
+        self.assertIn("学習目的と課題ルール", full["must_cover"])
+        question = server.fallback_question(full, 0, None)
+        self.assertIn("高校生は、生成AI", question)
+
     def test_session_completes_ten_questions_and_persists_score(self):
         payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
         session_id = payload["session"]["id"]
