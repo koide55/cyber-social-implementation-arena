@@ -167,6 +167,64 @@ class ArenaTest(unittest.TestCase):
         question = server.fallback_question(full, 0, None)
         self.assertIn("高校生は、生成AI", question)
 
+    def test_added_intermediate_and_advanced_scenarios(self):
+        cases = [
+            (
+                "ai_financial_fraud_impersonation_interview_intermediate",
+                "AI詐欺・偽音声",
+                "口座番号",
+                "既知の連絡先・公式窓口で別経路確認",
+                "生成AIによって、詐欺",
+            ),
+            (
+                "generative_ai_advertising_rights_interview_intermediate",
+                "AI広告はどこまで使えるか",
+                "実在するクライアント名",
+                "クライアント機密の入力禁止",
+                "生成AIは、広告",
+            ),
+            (
+                "municipal_ai_chatbot_governance_interview_intermediate",
+                "自治体AIチャットボット",
+                "実在する住民",
+                "AI案内と正式行政判断の区別",
+                "自治体が住民向け",
+            ),
+            (
+                "disaster_ai_misinformation_media_interview_intermediate",
+                "災害時の画像を信じる前に",
+                "実在する被災者",
+                "発信元・原典・時刻・場所・複数情報源",
+                "生成AIの普及で、災害時",
+            ),
+            (
+                "research_ai_integrity_interview_intermediate",
+                "研究に生成AIをどこまで使うか",
+                "実在する未発表データ",
+                "研究者本人の最終責任",
+                "研究者は、生成AI",
+            ),
+            (
+                "ai_hiring_fairness_interview_advanced",
+                "AIは人を公平に選べるか",
+                "実在する応募者",
+                "AIは自動的に公平ではない",
+                "採用活動にAI",
+            ),
+        ]
+        scenarios = server.list_scenarios(db_path=self.db_path)
+        by_id = {item["id"]: item for item in scenarios}
+
+        with server.connect(self.db_path) as conn:
+            for scenario_id, title, warning, must_cover, question in cases:
+                self.assertIn(scenario_id, by_id)
+                self.assertIn(title, by_id[scenario_id]["title"])
+                self.assertIn(warning, by_id[scenario_id]["guardrail_warning"])
+
+                full = server.get_scenario(conn, scenario_id)
+                self.assertIn(must_cover, full["must_cover"])
+                self.assertIn(question, server.fallback_question(full, 0, None))
+
     def test_session_completes_ten_questions_and_persists_score(self):
         payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
         session_id = payload["session"]["id"]
