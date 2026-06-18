@@ -24,6 +24,8 @@ OLLAMA_MODEL=llama4 python3 -m webarena.server --port 8000
 
 OpenAI ChatGPTを使う場合は、画面左側で `OpenAI ChatGPT` を選び、モデル名を入力して、OpenAI APIキーを登録します。APIキーはブラウザのJavaScriptからOpenAIへ直接送られず、ローカルバックエンドだけが `https://api.openai.com/v1/chat/completions` に接続します。
 
+OpenAI向けリクエストでは、`gpt-5.5` などデフォルト温度のみ対応するモデルとの互換性を優先し、`temperature` は明示指定しません。
+
 APIキーはローカルSQLiteに保存できます。環境変数を使う場合は次のように起動します。
 
 ```bash

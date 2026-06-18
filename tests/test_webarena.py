@@ -197,6 +197,7 @@ class ArenaTest(unittest.TestCase):
         self.assertEqual(row["model_name"], "gpt-test")
         self.assertNotIn("sk-secret", row["request_json"])
         self.assertNotIn("sk-secret", captured["body"])
+        self.assertNotIn("temperature", captured["body"])
         self.assertIsNotNone(captured["context"])
 
     def test_connection_test_fails_before_play_without_openai_key(self):

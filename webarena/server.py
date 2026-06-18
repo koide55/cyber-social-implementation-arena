@@ -617,7 +617,6 @@ class OpenAIAdapter(ChatAdapter):
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "temperature": temperature,
         }
         if json_schema is not None:
             payload["response_format"] = {
