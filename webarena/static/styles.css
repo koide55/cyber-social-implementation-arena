@@ -270,6 +270,42 @@ button:hover,
   color: var(--ink);
 }
 
+.request-email {
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fbfcfa;
+}
+
+.request-email summary {
+  padding: 10px 12px;
+  color: var(--ink);
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.request-email-body {
+  max-height: 320px;
+  overflow: auto;
+  padding: 0 12px 12px;
+  border-top: 1px solid var(--line);
+}
+
+.request-email-subject {
+  margin: 10px 0 8px;
+  color: var(--ink);
+  font-weight: 800;
+  line-height: 1.55;
+}
+
+.request-email-text {
+  margin: 0;
+  color: var(--muted);
+  font: inherit;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+
 .topbar {
   justify-content: space-between;
   padding: 18px 20px;

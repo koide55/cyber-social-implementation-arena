@@ -111,6 +111,49 @@ function renderScenarioMeta(scenario) {
     block.append(strong, document.createTextNode(value));
     els.scenarioMeta.append(block);
   }
+  renderRequestEmail(scenario.request_email);
+}
+
+function requestEmailSubject(requestEmail) {
+  if (!requestEmail || typeof requestEmail !== "object") return "";
+  return String(requestEmail.subject || "").trim();
+}
+
+function requestEmailBody(requestEmail) {
+  if (!requestEmail) return "";
+  if (typeof requestEmail === "string") return requestEmail.trim();
+  if (typeof requestEmail !== "object") return "";
+  return String(requestEmail.body || "").trim();
+}
+
+function renderRequestEmail(requestEmail) {
+  const subject = requestEmailSubject(requestEmail);
+  const body = requestEmailBody(requestEmail);
+  if (!subject && !body) return;
+
+  const details = document.createElement("details");
+  details.className = "request-email";
+
+  const summary = document.createElement("summary");
+  summary.textContent = "依頼メール";
+  details.append(summary);
+
+  const content = document.createElement("div");
+  content.className = "request-email-body";
+  if (subject) {
+    const subjectEl = document.createElement("p");
+    subjectEl.className = "request-email-subject";
+    subjectEl.textContent = `件名：${subject}`;
+    content.append(subjectEl);
+  }
+  if (body) {
+    const bodyEl = document.createElement("pre");
+    bodyEl.className = "request-email-text";
+    bodyEl.textContent = body;
+    content.append(bodyEl);
+  }
+  details.append(content);
+  els.scenarioMeta.append(details);
 }
 
 function renderRubric(scenario) {
@@ -334,12 +377,7 @@ async function loadScenarios() {
   }
   const selected = state.scenarios[0];
   if (selected) {
-    renderScenarioMeta({
-      title: selected.title,
-      player_role: selected.player_role,
-      interviewer_role: selected.interviewer_role,
-      audience: selected.audience,
-    });
+    renderScenarioMeta(selected);
     renderRubric(selected);
     renderProgress({
       scenario: selected,
