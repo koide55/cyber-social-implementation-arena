@@ -18,6 +18,8 @@ OLLAMA_MODEL=llama4 python3 -m webarena.server --port 8000
 
 画面左側の `LLM` と `モデル` で、セッション開始時に使うプロバイダとモデルを変更できます。開始したセッションは、その時点のプロバイダとモデルを保存し、途中で設定を変えても進行中セッションには影響しません。
 
+開始時には短い接続テストを実行します。LLMに接続できない場合、競技は開始されず、接続エラーが画面に表示されます。`テスト` ボタンで事前に手動確認することもできます。
+
 ## OpenAI ChatGPT
 
 OpenAI ChatGPTを使う場合は、画面左側で `OpenAI ChatGPT` を選び、モデル名を入力して、OpenAI APIキーを登録します。APIキーはブラウザのJavaScriptからOpenAIへ直接送られず、ローカルバックエンドだけが `https://api.openai.com/v1/chat/completions` に接続します。
@@ -30,6 +32,12 @@ OPENAI_API_KEY=sk-... OPENAI_MODEL=gpt-4o-mini python3 -m webarena.server --port
 
 環境変数 `OPENAI_API_KEY` がある場合は、画面で登録したキーより優先されます。
 
+PythonのCA証明書設定が欠けている環境では、バックエンドが `/etc/ssl/cert.pem` など既存のCA証明書束を自動利用します。明示したい場合は次のように起動できます。
+
+```bash
+SSL_CERT_FILE=/etc/ssl/cert.pem python3 -m webarena.server --port 8000
+```
+
 Ollamaが未起動またはモデル未導入の場合でも、記者質問と採点は開発用フォールバックで完走できます。
 
 ## 実装範囲
@@ -41,6 +49,7 @@ Ollamaが未起動またはモデル未導入の場合でも、記者質問と�
 - Ollama Adapterによるバックエンド経由のLLM呼び出し
 - OpenAI Chat Completions APIによるChatGPT利用
 - 画面からのプロバイダ・モデル変更とOpenAI APIキー登録
+- 競技開始前のLLM接続テスト
 - 10問完了後の採点結果表示
 - 研究分析向けJSONエクスポート
 
@@ -48,6 +57,7 @@ Ollamaが未起動またはモデル未導入の場合でも、記者質問と�
 
 - `GET /api/settings`
 - `POST /api/settings`
+- `POST /api/llm/test`
 - `GET /api/scenarios`
 - `POST /api/sessions`
 - `GET /api/sessions/{session_id}`

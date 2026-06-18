@@ -17,6 +17,7 @@ const els = {
   apiKeyField: document.querySelector("#apiKeyField"),
   apiKeyInput: document.querySelector("#apiKeyInput"),
   saveSettingsButton: document.querySelector("#saveSettingsButton"),
+  testConnectionButton: document.querySelector("#testConnectionButton"),
   settingsStatus: document.querySelector("#settingsStatus"),
   startButton: document.querySelector("#startButton"),
   scenarioMeta: document.querySelector("#scenarioMeta"),
@@ -70,7 +71,7 @@ async function fetchJson(url, options = {}) {
   });
   const data = await response.json();
   if (!response.ok) {
-    throw new Error(data.error || "通信エラー");
+    throw new Error(data.error || data.message || "通信エラー");
   }
   return data;
 }
@@ -78,6 +79,7 @@ async function fetchJson(url, options = {}) {
 function setBusy(isBusy) {
   els.startButton.disabled = isBusy;
   els.saveSettingsButton.disabled = isBusy;
+  els.testConnectionButton.disabled = isBusy;
   els.sendButton.disabled = isBusy || !state.session || state.session.status !== "questioning";
   els.answerInput.disabled = isBusy || !state.session || state.session.status !== "questioning";
   els.sessionStatus.textContent = isBusy ? "処理中" : statusLabel(state.session?.status);
@@ -284,6 +286,26 @@ async function saveSettings({ quiet = false } = {}) {
   return settings;
 }
 
+async function testConnection({ quiet = false } = {}) {
+  const provider = els.providerSelect.value;
+  const body = {
+    provider,
+    model: activeModelValue(),
+  };
+  if (els.apiKeyInput.value.trim()) {
+    body.openai_api_key = els.apiKeyInput.value.trim();
+  }
+  if (!quiet) {
+    els.settingsStatus.textContent = "接続テスト中";
+  }
+  const result = await fetchJson("/api/llm/test", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  els.settingsStatus.textContent = `接続OK: ${result.provider} / ${result.model}`;
+  return result;
+}
+
 function applyPayload(payload) {
   state.session = payload.session;
   state.scenario = payload.scenario;
@@ -333,6 +355,7 @@ async function startSession() {
     if (els.apiKeyInput.value.trim()) {
       await saveSettings({ quiet: true });
     }
+    els.settingsStatus.textContent = "開始前接続テスト中";
     const payload = await fetchJson("/api/sessions", {
       method: "POST",
       body: JSON.stringify({
@@ -389,6 +412,15 @@ els.saveSettingsButton.addEventListener("click", () => {
   saveSettings()
     .catch((error) => {
       els.settingsStatus.textContent = error.message;
+    })
+    .finally(() => setBusy(false));
+});
+els.testConnectionButton.addEventListener("click", () => {
+  setBusy(true);
+  testConnection()
+    .catch((error) => {
+      els.settingsStatus.textContent = `接続失敗: ${error.message}`;
+      appendSystemMessage(`LLM接続テストに失敗しました。\n${error.message}`);
     })
     .finally(() => setBusy(false));
 });

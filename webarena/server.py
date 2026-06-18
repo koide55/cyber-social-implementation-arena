@@ -6,6 +6,7 @@ import mimetypes
 import os
 import re
 import sqlite3
+import ssl
 import time
 import uuid
 from datetime import datetime, timezone
@@ -29,6 +30,11 @@ DEFAULT_PROVIDER = "ollama"
 DEFAULT_OLLAMA_MODEL = "llama4"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 PROVIDERS = {"ollama", "openai"}
+KNOWN_CA_FILES = (
+    "/etc/ssl/cert.pem",
+    "/opt/homebrew/etc/openssl@3/cert.pem",
+    "/usr/local/etc/openssl@3/cert.pem",
+)
 
 
 def utc_now() -> str:
@@ -37,6 +43,37 @@ def utc_now() -> str:
 
 def default_db_path() -> Path:
     return Path(os.environ.get("CYBER_ARENA_DB", str(ROOT / "arena.sqlite3")))
+
+
+def default_https_context() -> ssl.SSLContext:
+    explicit = os.environ.get("SSL_CERT_FILE", "")
+    if explicit and Path(explicit).exists():
+        return ssl.create_default_context(cafile=explicit)
+
+    default_paths = ssl.get_default_verify_paths()
+    if default_paths.cafile and Path(default_paths.cafile).exists():
+        return ssl.create_default_context()
+
+    for path in KNOWN_CA_FILES:
+        if Path(path).exists():
+            return ssl.create_default_context(cafile=path)
+
+    return ssl.create_default_context()
+
+
+def describe_request_error(exc: BaseException) -> str:
+    if isinstance(exc, HTTPError):
+        detail = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace").strip()
+            if body:
+                parsed = json.loads(body)
+                message = parsed.get("error", {}).get("message")
+                detail = f": {message or body[:500]}"
+        except Exception:
+            detail = ""
+        return f"HTTP Error {exc.code}: {exc.reason}{detail}"
+    return str(exc)
 
 
 class ArenaConnection(sqlite3.Connection):
@@ -419,6 +456,25 @@ class ChatAdapter:
     ) -> str:
         raise NotImplementedError
 
+    def test_connection(
+        self, *, conn: sqlite3.Connection | None = None, session_id: str | None = None
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        text = self.chat(
+            [{"role": "user", "content": "Reply with exactly: ok"}],
+            purpose="connection_test",
+            session_id=session_id,
+            conn=conn,
+            temperature=0.0,
+        )
+        return {
+            "ok": True,
+            "provider": self.provider,
+            "model": self.model,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "sample": text[:120],
+        }
+
     def log_call(
         self,
         conn: sqlite3.Connection | None,
@@ -534,6 +590,7 @@ class OpenAIAdapter(ChatAdapter):
         api_key: str | None = None,
         endpoint: str | None = None,
         timeout: float = 60.0,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         super().__init__(model or os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL))
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
@@ -542,6 +599,7 @@ class OpenAIAdapter(ChatAdapter):
             "https://api.openai.com/v1/chat/completions",
         )
         self.timeout = timeout
+        self.ssl_context = ssl_context or default_https_context()
 
     def chat(
         self,
@@ -585,7 +643,9 @@ class OpenAIAdapter(ChatAdapter):
                 },
                 method="POST",
             )
-            with urlopen(request, timeout=self.timeout) as response:
+            with urlopen(
+                request, timeout=self.timeout, context=self.ssl_context
+            ) as response:
                 data = json.loads(response.read().decode("utf-8"))
             response_text = str(
                 data.get("choices", [{}])[0].get("message", {}).get("content", "")
@@ -595,7 +655,7 @@ class OpenAIAdapter(ChatAdapter):
             status = "ok"
             return response_text
         except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, LLMError) as exc:
-            error = str(exc)
+            error = describe_request_error(exc)
             raise LLMError(error) from exc
         finally:
             duration_ms = int((time.monotonic() - started) * 1000)
@@ -647,6 +707,48 @@ def adapter_from_settings(
         conn, "ollama_model", os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
     )
     return OllamaAdapter(model=selected_model)
+
+
+def adapter_from_request(
+    conn: sqlite3.Connection, body: dict[str, Any]
+) -> ChatAdapter:
+    provider = str(body.get("provider") or "").strip() or None
+    model = str(body.get("model") or "").strip() or None
+    if provider == "openai" and str(body.get("openai_api_key") or "").strip():
+        return OpenAIAdapter(
+            model=model
+            or get_setting(
+                conn,
+                "openai_model",
+                os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL),
+            ),
+            api_key=str(body["openai_api_key"]).strip(),
+        )
+    return adapter_from_settings(conn, provider=provider, model=model)
+
+
+def test_llm_connection(
+    body: dict[str, Any] | None = None, *, db_path: Path | None = None
+) -> tuple[dict[str, Any], int]:
+    bootstrap(db_path)
+    body = body or {}
+    with connect(db_path) as conn:
+        adapter = adapter_from_request(conn, body)
+        try:
+            result = adapter.test_connection(conn=conn)
+            result["message"] = "接続テストに成功しました。"
+            return result, 200
+        except LLMError as exc:
+            return (
+                {
+                    "ok": False,
+                    "provider": getattr(adapter, "provider", "unknown"),
+                    "model": getattr(adapter, "model", ""),
+                    "error": str(exc),
+                    "message": "LLM接続テストに失敗しました。",
+                },
+                502,
+            )
 
 
 def reporter_messages(
@@ -1337,6 +1439,14 @@ class ArenaHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/sessions":
                 body = self.read_json()
+                test_payload, test_status = test_llm_connection(
+                    body, db_path=self.database_path
+                )
+                if not test_payload.get("ok"):
+                    self.send_json(test_payload, test_status)
+                    return
+                with connect(self.database_path) as conn:
+                    session_adapter = adapter_from_request(conn, body)
                 payload = start_session(
                     body.get("scenario_id", "ai_media_interview_basic"),
                     body.get("difficulty", "normal"),
@@ -1344,13 +1454,17 @@ class ArenaHandler(BaseHTTPRequestHandler):
                     body.get("provider"),
                     body.get("model"),
                     db_path=self.database_path,
-                    adapter=self.adapter,
+                    adapter=self.adapter or session_adapter,
                 )
                 self.send_json(payload, HTTPStatus.CREATED.value)
             elif path == "/api/settings":
                 body = self.read_json()
                 payload = update_settings(body, db_path=self.database_path)
                 self.send_json(payload)
+            elif path == "/api/llm/test":
+                body = self.read_json()
+                payload, status = test_llm_connection(body, db_path=self.database_path)
+                self.send_json(payload, status)
             elif path.startswith("/api/sessions/") and path.endswith("/answer"):
                 session_id = path.split("/")[3]
                 body = self.read_json()

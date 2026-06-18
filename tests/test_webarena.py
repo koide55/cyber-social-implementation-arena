@@ -169,9 +169,10 @@ class ArenaTest(unittest.TestCase):
         captured = {}
         original_urlopen = server.urlopen
 
-        def fake_urlopen(request, timeout):
+        def fake_urlopen(request, timeout, context=None):
             captured["headers"] = dict(request.header_items())
             captured["body"] = request.data.decode("utf-8")
+            captured["context"] = context
             return FakeHTTPResponse()
 
         try:
@@ -196,6 +197,18 @@ class ArenaTest(unittest.TestCase):
         self.assertEqual(row["model_name"], "gpt-test")
         self.assertNotIn("sk-secret", row["request_json"])
         self.assertNotIn("sk-secret", captured["body"])
+        self.assertIsNotNone(captured["context"])
+
+    def test_connection_test_fails_before_play_without_openai_key(self):
+        payload, status = server.test_llm_connection(
+            {"provider": "openai", "model": "gpt-test"},
+            db_path=self.db_path,
+        )
+
+        self.assertEqual(status, 502)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["provider"], "openai")
+        self.assertIn("API key", payload["error"])
 
 
 if __name__ == "__main__":
