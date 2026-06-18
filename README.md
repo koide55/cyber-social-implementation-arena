@@ -11,6 +11,13 @@ cp .env.example .env
 docker compose up --build
 ```
 
+Docker Hubのpreviewイメージを使う場合は、ローカルビルドの代わりに次のように起動できます。
+
+```bash
+docker compose -f docker-compose.preview.yml pull
+docker compose -f docker-compose.preview.yml up
+```
+
 ブラウザで `http://127.0.0.1:8000` を開きます。
 
 Pythonで直接起動する場合は、次のようにします。

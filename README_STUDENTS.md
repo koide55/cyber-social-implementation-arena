@@ -16,6 +16,16 @@ OllamaとOpenAIの両方を用意する必要はありません。
 
 リポジトリのフォルダで次を実行します。
 
+Docker Hubのpreviewイメージを使う場合は、こちらを使います。授業で配布された版を試すだけなら、この方法が簡単です。
+
+```bash
+cp .env.example .env
+docker compose -f docker-compose.preview.yml pull
+docker compose -f docker-compose.preview.yml up
+```
+
+ソースコードから自分のPCでビルドする場合は、こちらを使います。
+
 ```bash
 cp .env.example .env
 docker compose up --build
@@ -31,6 +41,12 @@ http://127.0.0.1:8000
 
 ```bash
 docker compose down
+```
+
+previewイメージ用のComposeで起動した場合は、停止時も同じファイルを指定します。
+
+```bash
+docker compose -f docker-compose.preview.yml down
 ```
 
 ## 3. Ollamaを使う場合
