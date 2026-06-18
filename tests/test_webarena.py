@@ -135,6 +135,20 @@ class ArenaTest(unittest.TestCase):
         question = server.fallback_question(full, 0, None)
         self.assertIn("病院がサイバーセキュリティ", question)
 
+    def test_sme_scenario_payload_and_fallback_question(self):
+        scenarios = server.list_scenarios(db_path=self.db_path)
+        scenario = next(
+            item for item in scenarios if item["id"] == "sme_ai_adoption_interview_basic"
+        )
+        self.assertIn("中小企業と生成AI", scenario["title"])
+        self.assertIn("実在する顧客", scenario["guardrail_warning"])
+
+        with server.connect(self.db_path) as conn:
+            full = server.get_scenario(conn, "sme_ai_adoption_interview_basic")
+        self.assertIn("生成AIの活用価値・生産性向上", full["must_cover"])
+        question = server.fallback_question(full, 0, None)
+        self.assertIn("中小企業は生成AI", question)
+
     def test_session_completes_ten_questions_and_persists_score(self):
         payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
         session_id = payload["session"]["id"]
