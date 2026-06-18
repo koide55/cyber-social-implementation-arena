@@ -1,0 +1,309 @@
+const state = {
+  scenarios: [],
+  session: null,
+  scenario: null,
+  turns: [],
+  score: null,
+};
+
+const els = {
+  scenarioSelect: document.querySelector("#scenarioSelect"),
+  modeSelect: document.querySelector("#modeSelect"),
+  difficultySelect: document.querySelector("#difficultySelect"),
+  startButton: document.querySelector("#startButton"),
+  scenarioMeta: document.querySelector("#scenarioMeta"),
+  sessionTitle: document.querySelector("#sessionTitle"),
+  sessionStatus: document.querySelector("#sessionStatus"),
+  chatLog: document.querySelector("#chatLog"),
+  answerForm: document.querySelector("#answerForm"),
+  answerInput: document.querySelector("#answerInput"),
+  charCount: document.querySelector("#charCount"),
+  sendButton: document.querySelector("#sendButton"),
+  progressRing: document.querySelector("#progressRing"),
+  progressText: document.querySelector("#progressText"),
+  questionTheme: document.querySelector("#questionTheme"),
+  rubricList: document.querySelector("#rubricList"),
+  scorePanel: document.querySelector("#scorePanel"),
+  exportLink: document.querySelector("#exportLink"),
+  totalScore: document.querySelector("#totalScore"),
+  subscoreList: document.querySelector("#subscoreList"),
+  overallComment: document.querySelector("#overallComment"),
+  bestPhrases: document.querySelector("#bestPhrases"),
+  improvements: document.querySelector("#improvements"),
+  messageTemplate: document.querySelector("#messageTemplate"),
+};
+
+const rubricLabels = {
+  technical_accuracy: "技術的正確さ",
+  risk_organization: "リスク整理力",
+  social_implementation: "社会実装力",
+  plain_language: "一般向け説明力",
+  cutout_resilience: "切り取られ耐性",
+  practical_advice: "実践的助言",
+  expertise: "専門家としての説得力",
+  trustworthy_attitude: "姿勢・信頼感",
+};
+
+const rubricMax = {
+  technical_accuracy: 20,
+  risk_organization: 15,
+  social_implementation: 15,
+  plain_language: 15,
+  cutout_resilience: 10,
+  practical_advice: 10,
+  expertise: 10,
+  trustworthy_attitude: 5,
+};
+
+async function fetchJson(url, options = {}) {
+  const response = await fetch(url, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error || "通信エラー");
+  }
+  return data;
+}
+
+function setBusy(isBusy) {
+  els.startButton.disabled = isBusy;
+  els.sendButton.disabled = isBusy || !state.session || state.session.status !== "questioning";
+  els.answerInput.disabled = isBusy || !state.session || state.session.status !== "questioning";
+  els.sessionStatus.textContent = isBusy ? "処理中" : statusLabel(state.session?.status);
+}
+
+function statusLabel(status) {
+  if (status === "questioning") return "進行中";
+  if (status === "scoring") return "採点中";
+  if (status === "result") return "完了";
+  return "未開始";
+}
+
+function renderScenarioMeta(scenario) {
+  if (!scenario) {
+    els.scenarioMeta.textContent = "";
+    return;
+  }
+  els.sessionTitle.textContent = scenario.title;
+  els.scenarioMeta.innerHTML = "";
+  const fields = [
+    ["あなたの役割", scenario.player_role],
+    ["相手", scenario.interviewer_role],
+    ["対象", scenario.audience],
+  ];
+  for (const [label, value] of fields) {
+    const block = document.createElement("p");
+    const strong = document.createElement("strong");
+    strong.textContent = label;
+    block.append(strong, document.createTextNode(value));
+    els.scenarioMeta.append(block);
+  }
+}
+
+function renderRubric(scenario) {
+  els.rubricList.innerHTML = "";
+  const items = scenario?.rubric?.items || [];
+  for (const item of items) {
+    const row = document.createElement("div");
+    row.className = "rubric-item";
+    const name = document.createElement("strong");
+    name.textContent = item.label;
+    const max = document.createElement("span");
+    max.textContent = `${item.max}点`;
+    row.append(name, max);
+    els.rubricList.append(row);
+  }
+}
+
+function renderProgress(payload) {
+  const progress = payload?.progress || { current_question: 0, total_questions: 10 };
+  const total = progress.total_questions || 10;
+  const current = Math.min(progress.current_question || 0, total);
+  const degrees = Math.round((current / total) * 360);
+  els.progressRing.style.setProperty("--progress", `${degrees}deg`);
+  els.progressText.textContent = `${current}/${total}`;
+  const plan = payload?.scenario?.question_plan || [];
+  els.questionTheme.textContent = plan[Math.max(current - 1, 0)] || "開始待ち";
+}
+
+function renderTurns(turns) {
+  els.chatLog.innerHTML = "";
+  if (!turns.length) {
+    appendSystemMessage("開始すると記者から最初の質問が届きます。");
+    return;
+  }
+  for (const turn of turns) {
+    appendTurn(turn);
+  }
+  els.chatLog.scrollTop = els.chatLog.scrollHeight;
+}
+
+function appendSystemMessage(text) {
+  appendTurn({ speaker: "system", content: text });
+}
+
+function appendTurn(turn) {
+  const node = els.messageTemplate.content.firstElementChild.cloneNode(true);
+  const speaker = node.querySelector(".message-speaker");
+  const body = node.querySelector(".message-body");
+  const labels = {
+    interviewer: "記者",
+    player: "あなた",
+    player_rejected: "未採用の入力",
+    system: "System",
+  };
+  node.classList.toggle("player", turn.speaker === "player");
+  node.classList.toggle("rejected", turn.speaker === "player_rejected");
+  node.classList.toggle("system", turn.speaker === "system");
+  speaker.textContent = labels[turn.speaker] || turn.speaker;
+  body.textContent = turn.content;
+  els.chatLog.append(node);
+}
+
+function renderScore(score, sessionId) {
+  if (!score) {
+    els.scorePanel.classList.add("hidden");
+    return;
+  }
+  els.scorePanel.classList.remove("hidden");
+  els.exportLink.href = `/api/sessions/${sessionId}/export?download=1`;
+  els.totalScore.textContent = score.total_score;
+  els.subscoreList.innerHTML = "";
+  for (const [key, value] of Object.entries(score.subscores || {})) {
+    const row = document.createElement("div");
+    row.className = "subscore-item";
+    const label = document.createElement("strong");
+    label.textContent = rubricLabels[key] || key;
+    const points = document.createElement("span");
+    points.textContent = `${value} / ${rubricMax[key] || "-"}`;
+    row.append(label, points);
+    els.subscoreList.append(row);
+  }
+  els.overallComment.textContent = score.overall_comment || "";
+  renderList(els.bestPhrases, score.best_phrases || []);
+  renderList(els.improvements, score.improvement_suggestions || []);
+}
+
+function renderList(target, items) {
+  target.innerHTML = "";
+  for (const item of items) {
+    const li = document.createElement("li");
+    li.textContent = item;
+    target.append(li);
+  }
+}
+
+function applyPayload(payload) {
+  state.session = payload.session;
+  state.scenario = payload.scenario;
+  state.turns = payload.turns || [];
+  state.score = payload.score || null;
+  renderScenarioMeta(state.scenario);
+  renderRubric(state.scenario);
+  renderProgress(payload);
+  renderTurns(state.turns);
+  renderScore(state.score, state.session?.id);
+  els.sessionStatus.textContent = statusLabel(state.session?.status);
+  const canAnswer = state.session?.status === "questioning";
+  els.answerInput.disabled = !canAnswer;
+  els.sendButton.disabled = !canAnswer;
+}
+
+async function loadScenarios() {
+  const data = await fetchJson("/api/scenarios");
+  state.scenarios = data.scenarios;
+  els.scenarioSelect.innerHTML = "";
+  for (const scenario of state.scenarios) {
+    const option = document.createElement("option");
+    option.value = scenario.id;
+    option.textContent = scenario.title;
+    els.scenarioSelect.append(option);
+  }
+  const selected = state.scenarios[0];
+  if (selected) {
+    renderScenarioMeta({
+      title: selected.title,
+      player_role: selected.player_role,
+      interviewer_role: selected.interviewer_role,
+      audience: selected.audience,
+    });
+    renderRubric(selected);
+    renderProgress({
+      scenario: selected,
+      progress: { current_question: 0, total_questions: selected.question_plan.length },
+    });
+  }
+  renderTurns([]);
+}
+
+async function startSession() {
+  setBusy(true);
+  try {
+    const payload = await fetchJson("/api/sessions", {
+      method: "POST",
+      body: JSON.stringify({
+        scenario_id: els.scenarioSelect.value,
+        mode: els.modeSelect.value,
+        difficulty: els.difficultySelect.value,
+      }),
+    });
+    applyPayload(payload);
+    els.answerInput.value = "";
+    updateCharCount();
+    els.answerInput.focus();
+  } catch (error) {
+    appendSystemMessage(error.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function sendAnswer(event) {
+  event.preventDefault();
+  const answer = els.answerInput.value.trim();
+  if (!answer || !state.session) return;
+  setBusy(true);
+  try {
+    const payload = await fetchJson(`/api/sessions/${state.session.id}/answer`, {
+      method: "POST",
+      body: JSON.stringify({ answer }),
+    });
+    applyPayload(payload);
+    if (payload.accepted === false && payload.message) {
+      appendSystemMessage(payload.message);
+      els.chatLog.scrollTop = els.chatLog.scrollHeight;
+    } else {
+      els.answerInput.value = "";
+      updateCharCount();
+    }
+  } catch (error) {
+    appendSystemMessage(error.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+function updateCharCount() {
+  els.charCount.textContent = `${els.answerInput.value.length} / 1200`;
+}
+
+els.startButton.addEventListener("click", startSession);
+els.answerForm.addEventListener("submit", sendAnswer);
+els.answerInput.addEventListener("input", updateCharCount);
+els.scenarioSelect.addEventListener("change", () => {
+  const selected = state.scenarios.find((scenario) => scenario.id === els.scenarioSelect.value);
+  if (selected) {
+    renderScenarioMeta(selected);
+    renderRubric(selected);
+    renderProgress({
+      scenario: selected,
+      progress: { current_question: 0, total_questions: selected.question_plan.length },
+    });
+  }
+});
+
+loadScenarios().catch((error) => {
+  appendSystemMessage(error.message);
+});

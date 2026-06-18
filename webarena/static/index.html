@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cyber Social Implementation Arena</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="side-panel">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <span></span>
+            <span></span>
+            <span></span>
+          </div>
+          <div>
+            <p class="eyebrow">Cyber Social Implementation Arena</p>
+            <h1>サイバー社会実装力チャレンジ</h1>
+          </div>
+        </div>
+
+        <section class="control-group">
+          <label for="scenarioSelect">シナリオ</label>
+          <select id="scenarioSelect"></select>
+        </section>
+
+        <section class="control-grid">
+          <label>
+            <span>モード</span>
+            <select id="modeSelect">
+              <option value="practice">練習</option>
+              <option value="exam">本番</option>
+              <option value="pressure">圧迫質問</option>
+            </select>
+          </label>
+          <label>
+            <span>難易度</span>
+            <select id="difficultySelect">
+              <option value="normal">標準</option>
+              <option value="easy">易しい</option>
+              <option value="hard">難しい</option>
+            </select>
+          </label>
+        </section>
+
+        <button id="startButton" class="primary-button" type="button">
+          <span aria-hidden="true">▶</span>
+          開始
+        </button>
+
+        <div id="scenarioMeta" class="meta-block"></div>
+      </aside>
+
+      <main class="interview-panel">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">Interview</p>
+            <h2 id="sessionTitle">生成AIリスクに関するテレビ取材</h2>
+          </div>
+          <div class="status-pill" id="sessionStatus">未開始</div>
+        </header>
+
+        <div class="notice">
+          実在の個人情報、顧客情報、未公開情報、機密情報は入力しないでください。
+        </div>
+
+        <section id="chatLog" class="chat-log" aria-live="polite"></section>
+
+        <form id="answerForm" class="answer-form">
+          <label for="answerInput">あなたの回答</label>
+          <textarea
+            id="answerInput"
+            maxlength="1200"
+            rows="5"
+            placeholder="専門家として、短く、正確に、誤解されにくく答える"
+            disabled
+          ></textarea>
+          <div class="form-row">
+            <span id="charCount">0 / 1200</span>
+            <button id="sendButton" type="submit" disabled>
+              <span aria-hidden="true">↗</span>
+              送信
+            </button>
+          </div>
+        </form>
+      </main>
+
+      <aside class="result-panel">
+        <section class="progress-box">
+          <div class="progress-ring" id="progressRing">
+            <span id="progressText">0/10</span>
+          </div>
+          <div>
+            <p class="eyebrow">Progress</p>
+            <h3 id="questionTheme">開始待ち</h3>
+          </div>
+        </section>
+
+        <section class="rubric-list">
+          <p class="eyebrow">Rubric</p>
+          <div id="rubricList"></div>
+        </section>
+
+        <section id="scorePanel" class="score-panel hidden">
+          <div class="score-head">
+            <p class="eyebrow">Result</p>
+            <a id="exportLink" href="#" target="_blank" rel="noreferrer">JSON</a>
+          </div>
+          <div class="score-total">
+            <span id="totalScore">0</span>
+            <small>/ 100</small>
+          </div>
+          <div id="subscoreList" class="subscore-list"></div>
+          <div class="feedback-block">
+            <h4>講評</h4>
+            <p id="overallComment"></p>
+          </div>
+          <div class="feedback-block">
+            <h4>強かったフレーズ</h4>
+            <ul id="bestPhrases"></ul>
+          </div>
+          <div class="feedback-block">
+            <h4>改善案</h4>
+            <ul id="improvements"></ul>
+          </div>
+        </section>
+      </aside>
+    </div>
+
+    <template id="messageTemplate">
+      <article class="message">
+        <div class="message-speaker"></div>
+        <div class="message-body"></div>
+      </article>
+    </template>
+
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>
+
