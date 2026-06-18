@@ -117,6 +117,24 @@ class ArenaTest(unittest.TestCase):
         self.assertIn("player_instructions", payload["scenario"])
         self.assertIn("3行程度", payload["scenario"]["player_instructions"])
 
+    def test_hospital_scenario_payload_and_fallback_question(self):
+        scenarios = server.list_scenarios(db_path=self.db_path)
+        scenario = next(
+            item
+            for item in scenarios
+            if item["id"] == "hospital_cyber_resilience_interview_basic"
+        )
+        self.assertIn("医療を止めない", scenario["title"])
+        self.assertIn("実在する患者", scenario["guardrail_warning"])
+
+        with server.connect(self.db_path) as conn:
+            full = server.get_scenario(
+                conn, "hospital_cyber_resilience_interview_basic"
+            )
+        self.assertIn("患者の命・安全", full["must_cover"])
+        question = server.fallback_question(full, 0, None)
+        self.assertIn("病院がサイバーセキュリティ", question)
+
     def test_session_completes_ten_questions_and_persists_score(self):
         payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
         session_id = payload["session"]["id"]

@@ -23,6 +23,7 @@ const els = {
   scenarioMeta: document.querySelector("#scenarioMeta"),
   sessionTitle: document.querySelector("#sessionTitle"),
   sessionStatus: document.querySelector("#sessionStatus"),
+  notice: document.querySelector(".notice"),
   chatLog: document.querySelector("#chatLog"),
   answerForm: document.querySelector("#answerForm"),
   answerInput: document.querySelector("#answerInput"),
@@ -113,6 +114,14 @@ function renderScenarioMeta(scenario) {
   }
   renderRequestEmail(scenario.request_email);
   renderPlayerInstructions(scenario.player_instructions);
+  renderGuardrailWarning(scenario.guardrail_warning);
+}
+
+function renderGuardrailWarning(warning) {
+  const text = String(warning || "").trim();
+  if (!els.notice) return;
+  els.notice.textContent =
+    text || "実在の個人情報、顧客情報、未公開情報、機密情報は入力しないでください。";
 }
 
 function requestEmailSubject(requestEmail) {
@@ -247,13 +256,15 @@ function renderScore(score, sessionId) {
   els.exportLink.href = `/api/sessions/${sessionId}/export?download=1`;
   els.totalScore.textContent = score.total_score;
   els.subscoreList.innerHTML = "";
+  const rubricItems = state.scenario?.rubric?.items || [];
+  const rubricByKey = Object.fromEntries(rubricItems.map((item) => [item.key, item]));
   for (const [key, value] of Object.entries(score.subscores || {})) {
     const row = document.createElement("div");
     row.className = "subscore-item";
     const label = document.createElement("strong");
-    label.textContent = rubricLabels[key] || key;
+    label.textContent = rubricByKey[key]?.label || rubricLabels[key] || key;
     const points = document.createElement("span");
-    points.textContent = `${value} / ${rubricMax[key] || "-"}`;
+    points.textContent = `${value} / ${rubricByKey[key]?.max || rubricMax[key] || "-"}`;
     row.append(label, points);
     els.subscoreList.append(row);
   }

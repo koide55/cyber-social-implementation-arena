@@ -274,6 +274,7 @@ def list_scenarios(db_path: Path | None = None) -> list[dict[str, Any]]:
                     "audience": scenario["audience"],
                     "request_email": scenario.get("request_email"),
                     "player_instructions": scenario.get("player_instructions", ""),
+                    "guardrail_warning": scenario.get("guardrails", {}).get("warning", ""),
                     "question_plan": scenario["question_plan"],
                     "rubric": scenario["rubric"],
                     "must_cover": scenario.get("must_cover", []),
@@ -809,6 +810,9 @@ def fallback_question(
 ) -> str:
     theme = scenario["question_plan"][question_index]
     lead = "ありがとうございます。" if previous_answer else "まず伺います。"
+    question_examples = scenario.get("question_examples") or []
+    if question_index < len(question_examples):
+        return f"{lead}{question_examples[question_index]}"
     templates = [
         "{lead}生成AIを使うとき、最初にどのような点を意識すべきでしょうか？",
         "{lead}視聴者が生成AIに入力してはいけない情報には、どのようなものがありますか？",
@@ -944,6 +948,7 @@ def public_session_payload(
             "audience": scenario["audience"],
             "request_email": scenario.get("request_email"),
             "player_instructions": scenario.get("player_instructions", ""),
+            "guardrail_warning": scenario.get("guardrails", {}).get("warning", ""),
             "question_plan": scenario["question_plan"],
             "rubric": scenario["rubric"],
             "must_cover": scenario.get("must_cover", []),
@@ -1232,6 +1237,10 @@ def deterministic_score(
         "expertise": ["ログ", "権限", "インシデント", "個人情報", "セキュリティ"],
         "trustworthy_attitude": ["不安", "便利", "バランス", "冷静", "煽ら"],
     }
+    scenario_keywords = scenario.get("fallback_keywords") or {}
+    for key, words in scenario_keywords.items():
+        if key in keywords and isinstance(words, list):
+            keywords[key] = keywords[key] + [str(word) for word in words]
     base = {
         "technical_accuracy": 12,
         "risk_organization": 8,
