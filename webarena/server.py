@@ -25,6 +25,10 @@ MAX_ANSWER_CHARS = 1200
 QUESTIONING = "questioning"
 SCORING = "scoring"
 RESULT = "result"
+DEFAULT_PROVIDER = "ollama"
+DEFAULT_OLLAMA_MODEL = "llama4"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+PROVIDERS = {"ollama", "openai"}
 
 
 def utc_now() -> str:
@@ -35,10 +39,18 @@ def default_db_path() -> Path:
     return Path(os.environ.get("CYBER_ARENA_DB", str(ROOT / "arena.sqlite3")))
 
 
+class ArenaConnection(sqlite3.Connection):
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        try:
+            return bool(super().__exit__(exc_type, exc, tb))
+        finally:
+            self.close()
+
+
 def connect(db_path: Path | None = None) -> sqlite3.Connection:
     path = db_path or default_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, factory=ArenaConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
@@ -72,6 +84,7 @@ def init_db(db_path: Path | None = None) -> None:
                 current_question_index INTEGER NOT NULL,
                 started_at TEXT NOT NULL,
                 finished_at TEXT,
+                model_provider TEXT NOT NULL DEFAULT 'ollama',
                 model_name TEXT NOT NULL,
                 total_score INTEGER,
                 FOREIGN KEY (scenario_id) REFERENCES scenarios(id)
@@ -110,6 +123,7 @@ def init_db(db_path: Path | None = None) -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT,
                 purpose TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT 'ollama',
                 model_name TEXT NOT NULL,
                 request_json TEXT NOT NULL,
                 response_text TEXT NOT NULL,
@@ -118,8 +132,24 @@ def init_db(db_path: Path | None = None) -> None:
                 error TEXT,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
+        ensure_column(conn, "sessions", "model_provider", "TEXT NOT NULL DEFAULT 'ollama'")
+        ensure_column(conn, "llm_calls", "provider", "TEXT NOT NULL DEFAULT 'ollama'")
+
+
+def ensure_column(
+    conn: sqlite3.Connection, table: str, column: str, definition: str
+) -> None:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    if column not in {row["name"] for row in rows}:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def load_scenario_files() -> list[dict[str, Any]]:
@@ -214,6 +244,99 @@ def list_scenarios(db_path: Path | None = None) -> list[dict[str, Any]]:
         return scenarios
 
 
+def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return str(row["value"]) if row is not None else default
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at
+        """,
+        (key, value, utc_now()),
+    )
+
+
+def delete_setting(conn: sqlite3.Connection, key: str) -> None:
+    conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+
+
+def mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "********"
+    return f"{value[:3]}...{value[-4:]}"
+
+
+def public_settings(db_path: Path | None = None) -> dict[str, Any]:
+    bootstrap(db_path)
+    with connect(db_path) as conn:
+        provider = get_setting(conn, "llm_provider", DEFAULT_PROVIDER)
+        if provider not in PROVIDERS:
+            provider = DEFAULT_PROVIDER
+        ollama_model = get_setting(
+            conn, "ollama_model", os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
+        )
+        openai_model = get_setting(
+            conn, "openai_model", os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
+        )
+        env_key = os.environ.get("OPENAI_API_KEY", "")
+        stored_key = get_setting(conn, "openai_api_key", "")
+        key_source = "environment" if env_key else "local" if stored_key else "missing"
+        key_value = env_key or stored_key
+        return {
+            "provider": provider,
+            "ollama_model": ollama_model,
+            "openai_model": openai_model,
+            "openai_api_key_configured": bool(key_value),
+            "openai_api_key_hint": mask_secret(key_value),
+            "openai_api_key_source": key_source,
+            "providers": [
+                {"value": "ollama", "label": "Ollama Local"},
+                {"value": "openai", "label": "OpenAI ChatGPT"},
+            ],
+            "model_examples": {
+                "ollama": [DEFAULT_OLLAMA_MODEL, "llama3.1", "mistral"],
+                "openai": [DEFAULT_OPENAI_MODEL, "gpt-4o", "gpt-5.5"],
+            },
+        }
+
+
+def update_settings(body: dict[str, Any], db_path: Path | None = None) -> dict[str, Any]:
+    bootstrap(db_path)
+    provider = str(body.get("provider", "")).strip()
+    ollama_model = str(body.get("ollama_model", "")).strip()
+    openai_model = str(body.get("openai_model", "")).strip()
+    openai_api_key = str(body.get("openai_api_key", "")).strip()
+    clear_openai_api_key = bool(body.get("clear_openai_api_key", False))
+
+    if provider and provider not in PROVIDERS:
+        raise ValueError(f"unknown provider: {provider}")
+    if ollama_model and len(ollama_model) > 120:
+        raise ValueError("ollama model name is too long")
+    if openai_model and len(openai_model) > 120:
+        raise ValueError("openai model name is too long")
+
+    with connect(db_path) as conn:
+        if provider:
+            set_setting(conn, "llm_provider", provider)
+        if ollama_model:
+            set_setting(conn, "ollama_model", ollama_model)
+        if openai_model:
+            set_setting(conn, "openai_model", openai_model)
+        if clear_openai_api_key:
+            delete_setting(conn, "openai_api_key")
+        elif openai_api_key:
+            set_setting(conn, "openai_api_key", openai_api_key)
+    return public_settings(db_path)
+
+
 def get_session(conn: sqlite3.Connection, session_id: str) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
     if row is None:
@@ -278,14 +401,70 @@ class LLMError(RuntimeError):
     pass
 
 
-class OllamaAdapter:
+class ChatAdapter:
+    provider = "base"
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+    def chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        purpose: str,
+        session_id: str | None,
+        conn: sqlite3.Connection | None,
+        json_schema: dict[str, Any] | None = None,
+        temperature: float = 0.3,
+    ) -> str:
+        raise NotImplementedError
+
+    def log_call(
+        self,
+        conn: sqlite3.Connection | None,
+        *,
+        session_id: str | None,
+        purpose: str,
+        request_payload: dict[str, Any],
+        response_text: str,
+        status: str,
+        duration_ms: int,
+        error: str | None,
+    ) -> None:
+        if conn is None:
+            return
+        conn.execute(
+            """
+            INSERT INTO llm_calls (
+                session_id, purpose, provider, model_name, request_json, response_text,
+                status, duration_ms, error, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                session_id,
+                purpose,
+                self.provider,
+                self.model,
+                json.dumps(request_payload, ensure_ascii=False),
+                response_text,
+                status,
+                duration_ms,
+                error,
+                utc_now(),
+            ),
+        )
+
+
+class OllamaAdapter(ChatAdapter):
+    provider = "ollama"
+
     def __init__(
         self,
         model: str | None = None,
         endpoint: str | None = None,
         timeout: float = 60.0,
     ) -> None:
-        self.model = model or os.environ.get("OLLAMA_MODEL", "llama4")
+        self.model = model or os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
         self.endpoint = endpoint or os.environ.get(
             "CYBER_ARENA_OLLAMA_URL", "http://127.0.0.1:11434/api/chat"
         )
@@ -333,26 +512,141 @@ class OllamaAdapter:
             raise LLMError(error) from exc
         finally:
             duration_ms = int((time.monotonic() - started) * 1000)
-            if conn is not None:
-                conn.execute(
-                    """
-                    INSERT INTO llm_calls (
-                        session_id, purpose, model_name, request_json, response_text,
-                        status, duration_ms, error, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        session_id,
-                        purpose,
-                        self.model,
-                        json.dumps(payload, ensure_ascii=False),
-                        response_text,
-                        status,
-                        duration_ms,
-                        error,
-                        utc_now(),
-                    ),
-                )
+            ChatAdapter.log_call(
+                self,
+                conn,
+                session_id=session_id,
+                purpose=purpose,
+                request_payload=payload,
+                response_text=response_text,
+                status=status,
+                duration_ms=duration_ms,
+                error=error,
+            )
+
+
+class OpenAIAdapter(ChatAdapter):
+    provider = "openai"
+
+    def __init__(
+        self,
+        model: str | None = None,
+        api_key: str | None = None,
+        endpoint: str | None = None,
+        timeout: float = 60.0,
+    ) -> None:
+        super().__init__(model or os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL))
+        self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
+        self.endpoint = endpoint or os.environ.get(
+            "CYBER_ARENA_OPENAI_URL",
+            "https://api.openai.com/v1/chat/completions",
+        )
+        self.timeout = timeout
+
+    def chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        purpose: str,
+        session_id: str | None,
+        conn: sqlite3.Connection | None,
+        json_schema: dict[str, Any] | None = None,
+        temperature: float = 0.3,
+    ) -> str:
+        if not self.api_key:
+            raise LLMError("OpenAI API key is not configured")
+
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if json_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "arena_score",
+                    "strict": True,
+                    "schema": strict_json_schema(json_schema),
+                },
+            }
+
+        started = time.monotonic()
+        status = "error"
+        response_text = ""
+        error = None
+        try:
+            request = Request(
+                self.endpoint,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                },
+                method="POST",
+            )
+            with urlopen(request, timeout=self.timeout) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            response_text = str(
+                data.get("choices", [{}])[0].get("message", {}).get("content", "")
+            ).strip()
+            if not response_text:
+                raise LLMError("OpenAI returned an empty message")
+            status = "ok"
+            return response_text
+        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, LLMError) as exc:
+            error = str(exc)
+            raise LLMError(error) from exc
+        finally:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            self.log_call(
+                conn,
+                session_id=session_id,
+                purpose=purpose,
+                request_payload=payload,
+                response_text=response_text,
+                status=status,
+                duration_ms=duration_ms,
+                error=error,
+            )
+
+
+def strict_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    copied = json.loads(json.dumps(schema))
+
+    def visit(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("type") == "object":
+                node.setdefault("additionalProperties", False)
+            for value in node.values():
+                visit(value)
+        elif isinstance(node, list):
+            for value in node:
+                visit(value)
+
+    visit(copied)
+    return copied
+
+
+def adapter_from_settings(
+    conn: sqlite3.Connection,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+) -> ChatAdapter:
+    selected_provider = provider or get_setting(conn, "llm_provider", DEFAULT_PROVIDER)
+    if selected_provider not in PROVIDERS:
+        selected_provider = DEFAULT_PROVIDER
+    if selected_provider == "openai":
+        selected_model = model or get_setting(
+            conn, "openai_model", os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
+        )
+        api_key = os.environ.get("OPENAI_API_KEY") or get_setting(conn, "openai_api_key", "")
+        return OpenAIAdapter(model=selected_model, api_key=api_key)
+    selected_model = model or get_setting(
+        conn, "ollama_model", os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
+    )
+    return OllamaAdapter(model=selected_model)
 
 
 def reporter_messages(
@@ -433,7 +727,7 @@ def generate_question(
     scenario: dict[str, Any],
     question_index: int,
     previous_answer: str | None,
-    adapter: OllamaAdapter,
+    adapter: ChatAdapter,
 ) -> str:
     theme = scenario["question_plan"][question_index]
     try:
@@ -549,21 +843,24 @@ def start_session(
     scenario_id: str = "ai_media_interview_basic",
     difficulty: str = "normal",
     mode: str = "practice",
+    provider: str | None = None,
+    model: str | None = None,
     *,
     db_path: Path | None = None,
-    adapter: OllamaAdapter | None = None,
+    adapter: ChatAdapter | None = None,
 ) -> dict[str, Any]:
     bootstrap(db_path)
-    adapter = adapter or OllamaAdapter()
     session_id = str(uuid.uuid4())
     with connect(db_path) as conn:
+        adapter = adapter or adapter_from_settings(conn, provider=provider, model=model)
+        adapter_provider = getattr(adapter, "provider", provider or DEFAULT_PROVIDER)
         scenario = get_scenario(conn, scenario_id)
         conn.execute(
             """
             INSERT INTO sessions (
                 id, scenario_id, mode, difficulty, status,
-                current_question_index, started_at, model_name
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                current_question_index, started_at, model_provider, model_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 session_id,
@@ -573,9 +870,11 @@ def start_session(
                 QUESTIONING,
                 0,
                 utc_now(),
+                adapter_provider,
                 adapter.model,
             ),
         )
+        conn.commit()
         session = get_session(conn, session_id)
         generate_question(conn, session, scenario, 0, None, adapter)
         return public_session_payload(conn, session_id)
@@ -586,13 +885,17 @@ def answer_session(
     answer: str,
     *,
     db_path: Path | None = None,
-    adapter: OllamaAdapter | None = None,
+    adapter: ChatAdapter | None = None,
 ) -> dict[str, Any]:
     bootstrap(db_path)
-    adapter = adapter or OllamaAdapter()
     clean_answer = answer.strip()
     with connect(db_path) as conn:
         session = get_session(conn, session_id)
+        adapter = adapter or adapter_from_settings(
+            conn,
+            provider=session.get("model_provider", DEFAULT_PROVIDER),
+            model=session.get("model_name"),
+        )
         if session["status"] == RESULT:
             return public_session_payload(conn, session_id, include_score=True)
         if session["status"] not in (QUESTIONING, SCORING):
@@ -628,6 +931,7 @@ def answer_session(
             conn.execute(
                 "UPDATE sessions SET status = ? WHERE id = ?", (SCORING, session_id)
             )
+            conn.commit()
             score = score_session_locked(conn, session_id, scenario, adapter)
             payload = public_session_payload(conn, session_id, include_score=True)
             payload.update({"accepted": True, "completed": True, "score": score})
@@ -638,6 +942,7 @@ def answer_session(
             "UPDATE sessions SET current_question_index = ? WHERE id = ?",
             (next_index, session_id),
         )
+        conn.commit()
         updated_session = get_session(conn, session_id)
         generate_question(conn, updated_session, scenario, next_index, clean_answer, adapter)
         payload = public_session_payload(conn, session_id)
@@ -787,7 +1092,7 @@ def normalize_score(score: dict[str, Any]) -> dict[str, Any]:
 
 
 def deterministic_score(
-    scenario: dict[str, Any], turns: list[dict[str, Any]]
+    scenario: dict[str, Any], turns: list[dict[str, Any]], attempted_source: str = "llm"
 ) -> dict[str, Any]:
     answers = [turn["content"] for turn in turns if turn["speaker"] == "player"]
     joined = "\n".join(answers)
@@ -855,8 +1160,8 @@ def deterministic_score(
                 "法律や権利面は断定せず、専門家確認の必要性を明示する",
             ],
             "overall_comment": (
-                "Ollamaに接続できなかったため、固定ルーブリックとキーワードに基づく"
-                "開発用採点を行いました。"
+                f"{attempted_source}に接続できなかったため、固定ルーブリックと"
+                "キーワードに基づく開発用採点を行いました。"
             ),
             "scoring_source": "deterministic_fallback",
         }
@@ -891,7 +1196,7 @@ def score_session_locked(
     conn: sqlite3.Connection,
     session_id: str,
     scenario: dict[str, Any],
-    adapter: OllamaAdapter,
+    adapter: ChatAdapter,
 ) -> dict[str, Any]:
     existing = get_score(conn, session_id)
     if existing is not None:
@@ -910,9 +1215,12 @@ def score_session_locked(
             temperature=0.1,
         )
         parsed = extract_json_object(raw)
+        parsed["scoring_source"] = getattr(adapter, "provider", "llm")
         score = normalize_score(parsed)
     except (LLMError, json.JSONDecodeError, TypeError, ValueError):
-        score = deterministic_score(scenario, turns)
+        score = deterministic_score(
+            scenario, turns, getattr(adapter, "provider", "LLM")
+        )
 
     subscores = score["subscores"]
     conn.execute(
@@ -954,12 +1262,16 @@ def score_session(
     session_id: str,
     *,
     db_path: Path | None = None,
-    adapter: OllamaAdapter | None = None,
+    adapter: ChatAdapter | None = None,
 ) -> dict[str, Any]:
     bootstrap(db_path)
-    adapter = adapter or OllamaAdapter()
     with connect(db_path) as conn:
         session = get_session(conn, session_id)
+        adapter = adapter or adapter_from_settings(
+            conn,
+            provider=session.get("model_provider", DEFAULT_PROVIDER),
+            model=session.get("model_name"),
+        )
         scenario = get_scenario(conn, session["scenario_id"])
         return score_session_locked(conn, session_id, scenario, adapter)
 
@@ -1004,6 +1316,8 @@ class ArenaHandler(BaseHTTPRequestHandler):
         try:
             if path == "/health":
                 self.send_json({"ok": True, "time": utc_now()})
+            elif path == "/api/settings":
+                self.send_json(public_settings(self.database_path))
             elif path == "/api/scenarios":
                 self.send_json({"scenarios": list_scenarios(self.database_path)})
             elif path.startswith("/api/sessions/"):
@@ -1027,10 +1341,16 @@ class ArenaHandler(BaseHTTPRequestHandler):
                     body.get("scenario_id", "ai_media_interview_basic"),
                     body.get("difficulty", "normal"),
                     body.get("mode", "practice"),
+                    body.get("provider"),
+                    body.get("model"),
                     db_path=self.database_path,
                     adapter=self.adapter,
                 )
                 self.send_json(payload, HTTPStatus.CREATED.value)
+            elif path == "/api/settings":
+                body = self.read_json()
+                payload = update_settings(body, db_path=self.database_path)
+                self.send_json(payload)
             elif path.startswith("/api/sessions/") and path.endswith("/answer"):
                 session_id = path.split("/")[3]
                 body = self.read_json()
@@ -1104,9 +1424,9 @@ class ArenaHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def make_handler(db_path: Path | None = None, adapter: OllamaAdapter | None = None):
+def make_handler(db_path: Path | None = None, adapter: ChatAdapter | None = None):
     handler_db_path = db_path
-    handler_adapter = adapter or OllamaAdapter()
+    handler_adapter = adapter
 
     class ConfiguredArenaHandler(ArenaHandler):
         database_path = handler_db_path
@@ -1123,11 +1443,9 @@ def main() -> None:
     args = parser.parse_args()
 
     bootstrap(args.db)
-    server = ThreadingHTTPServer(
-        (args.host, args.port), make_handler(args.db, OllamaAdapter())
-    )
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.db))
     print(f"Cyber Social Implementation Arena: http://{args.host}:{args.port}")
-    print("Ollama endpoint is used only by the backend adapter.")
+    print("LLM endpoints are used only by the backend adapter.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

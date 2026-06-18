@@ -34,6 +34,7 @@ body {
 
 button,
 select,
+input,
 textarea {
   font: inherit;
 }
@@ -158,6 +159,7 @@ h4 {
 
 .control-group,
 .control-grid,
+.model-settings,
 .meta-block,
 .rubric-list,
 .score-panel {
@@ -177,14 +179,30 @@ h4 {
   gap: 10px;
 }
 
+.model-settings {
+  display: grid;
+  gap: 10px;
+}
+
+.model-settings label {
+  display: grid;
+  gap: 7px;
+}
+
+.model-settings label.hidden {
+  display: none;
+}
+
 label,
-.control-grid span {
+.control-grid span,
+.model-settings span {
   color: var(--muted);
   font-size: 0.86rem;
   font-weight: 700;
 }
 
 select,
+input,
 textarea {
   width: 100%;
   border: 1px solid #c9d1cc;
@@ -194,6 +212,11 @@ textarea {
 }
 
 select {
+  min-height: 40px;
+  padding: 0 10px;
+}
+
+input {
   min-height: 40px;
   padding: 0 10px;
 }
@@ -348,6 +371,27 @@ button:hover,
   padding: 0 16px;
 }
 
+.settings-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 10px;
+  align-items: center;
+}
+
+.settings-row button {
+  min-height: 36px;
+  padding: 0 12px;
+  background: var(--blue);
+  font-size: 0.82rem;
+}
+
+.settings-row p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
 .progress-box {
   align-items: flex-start;
 }
@@ -497,4 +541,3 @@ button:hover,
     width: 100%;
   }
 }
-

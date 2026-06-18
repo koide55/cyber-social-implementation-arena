@@ -4,12 +4,20 @@ const state = {
   scenario: null,
   turns: [],
   score: null,
+  settings: null,
 };
 
 const els = {
   scenarioSelect: document.querySelector("#scenarioSelect"),
   modeSelect: document.querySelector("#modeSelect"),
   difficultySelect: document.querySelector("#difficultySelect"),
+  providerSelect: document.querySelector("#providerSelect"),
+  modelInput: document.querySelector("#modelInput"),
+  modelExamples: document.querySelector("#modelExamples"),
+  apiKeyField: document.querySelector("#apiKeyField"),
+  apiKeyInput: document.querySelector("#apiKeyInput"),
+  saveSettingsButton: document.querySelector("#saveSettingsButton"),
+  settingsStatus: document.querySelector("#settingsStatus"),
   startButton: document.querySelector("#startButton"),
   scenarioMeta: document.querySelector("#scenarioMeta"),
   sessionTitle: document.querySelector("#sessionTitle"),
@@ -69,6 +77,7 @@ async function fetchJson(url, options = {}) {
 
 function setBusy(isBusy) {
   els.startButton.disabled = isBusy;
+  els.saveSettingsButton.disabled = isBusy;
   els.sendButton.disabled = isBusy || !state.session || state.session.status !== "questioning";
   els.answerInput.disabled = isBusy || !state.session || state.session.status !== "questioning";
   els.sessionStatus.textContent = isBusy ? "処理中" : statusLabel(state.session?.status);
@@ -195,6 +204,86 @@ function renderList(target, items) {
   }
 }
 
+function activeModelValue() {
+  return els.modelInput.value.trim();
+}
+
+function renderModelExamples() {
+  const provider = els.providerSelect.value;
+  const examples = state.settings?.model_examples?.[provider] || [];
+  els.modelExamples.innerHTML = "";
+  for (const model of examples) {
+    const option = document.createElement("option");
+    option.value = model;
+    els.modelExamples.append(option);
+  }
+}
+
+function renderSettings(settings) {
+  state.settings = settings;
+  els.providerSelect.value = settings.provider || "ollama";
+  els.modelInput.value =
+    els.providerSelect.value === "openai"
+      ? settings.openai_model || "gpt-4o-mini"
+      : settings.ollama_model || "llama4";
+  renderModelExamples();
+  renderApiKeyState();
+}
+
+function renderApiKeyState() {
+  const isOpenAI = els.providerSelect.value === "openai";
+  els.apiKeyField.classList.toggle("hidden", !isOpenAI);
+  const settings = state.settings;
+  if (!settings) {
+    els.settingsStatus.textContent = "設定を読み込み中";
+    return;
+  }
+  if (isOpenAI) {
+    if (settings.openai_api_key_configured) {
+      const source = settings.openai_api_key_source === "environment" ? "環境変数" : "ローカル保存";
+      els.settingsStatus.textContent = `OpenAIキー設定済み (${source}: ${settings.openai_api_key_hint})`;
+    } else {
+      els.settingsStatus.textContent = "OpenAIキー未登録";
+    }
+  } else {
+    els.settingsStatus.textContent = `Ollama: ${els.modelInput.value || "モデル未指定"}`;
+  }
+}
+
+async function loadSettings() {
+  const settings = await fetchJson("/api/settings");
+  renderSettings(settings);
+}
+
+async function saveSettings({ quiet = false } = {}) {
+  const provider = els.providerSelect.value;
+  const model = activeModelValue();
+  const body = {
+    provider,
+    ollama_model: provider === "ollama" ? model : state.settings?.ollama_model,
+    openai_model: provider === "openai" ? model : state.settings?.openai_model,
+  };
+  if (els.apiKeyInput.value.trim()) {
+    body.openai_api_key = els.apiKeyInput.value.trim();
+  }
+  if (!quiet) {
+    els.settingsStatus.textContent = "保存中";
+  }
+  const settings = await fetchJson("/api/settings", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  els.apiKeyInput.value = "";
+  renderSettings(settings);
+  if (!quiet) {
+    els.settingsStatus.textContent =
+      provider === "openai" && settings.openai_api_key_configured
+        ? `保存しました (${settings.openai_api_key_hint})`
+        : "保存しました";
+  }
+  return settings;
+}
+
 function applyPayload(payload) {
   state.session = payload.session;
   state.scenario = payload.scenario;
@@ -241,12 +330,17 @@ async function loadScenarios() {
 async function startSession() {
   setBusy(true);
   try {
+    if (els.apiKeyInput.value.trim()) {
+      await saveSettings({ quiet: true });
+    }
     const payload = await fetchJson("/api/sessions", {
       method: "POST",
       body: JSON.stringify({
         scenario_id: els.scenarioSelect.value,
         mode: els.modeSelect.value,
         difficulty: els.difficultySelect.value,
+        provider: els.providerSelect.value,
+        model: activeModelValue(),
       }),
     });
     applyPayload(payload);
@@ -290,8 +384,27 @@ function updateCharCount() {
 }
 
 els.startButton.addEventListener("click", startSession);
+els.saveSettingsButton.addEventListener("click", () => {
+  setBusy(true);
+  saveSettings()
+    .catch((error) => {
+      els.settingsStatus.textContent = error.message;
+    })
+    .finally(() => setBusy(false));
+});
 els.answerForm.addEventListener("submit", sendAnswer);
 els.answerInput.addEventListener("input", updateCharCount);
+els.providerSelect.addEventListener("change", () => {
+  if (state.settings) {
+    els.modelInput.value =
+      els.providerSelect.value === "openai"
+        ? state.settings.openai_model || "gpt-4o-mini"
+        : state.settings.ollama_model || "llama4";
+  }
+  renderModelExamples();
+  renderApiKeyState();
+});
+els.modelInput.addEventListener("input", renderApiKeyState);
 els.scenarioSelect.addEventListener("change", () => {
   const selected = state.scenarios.find((scenario) => scenario.id === els.scenarioSelect.value);
   if (selected) {
@@ -304,6 +417,6 @@ els.scenarioSelect.addEventListener("change", () => {
   }
 });
 
-loadScenarios().catch((error) => {
+Promise.all([loadScenarios(), loadSettings()]).catch((error) => {
   appendSystemMessage(error.message);
 });

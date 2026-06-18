@@ -122,7 +122,81 @@ class ArenaTest(unittest.TestCase):
         self.assertEqual(latest["session"]["status"], server.RESULT)
         self.assertEqual(latest["score"]["scoring_source"], "deterministic_fallback")
 
+    def test_settings_select_openai_model_without_returning_key(self):
+        settings = server.update_settings(
+            {
+                "provider": "openai",
+                "openai_model": "gpt-test",
+                "openai_api_key": "sk-test-secret-1234",
+            },
+            db_path=self.db_path,
+        )
+
+        self.assertEqual(settings["provider"], "openai")
+        self.assertEqual(settings["openai_model"], "gpt-test")
+        self.assertTrue(settings["openai_api_key_configured"])
+        self.assertNotIn("sk-test-secret-1234", json.dumps(settings))
+
+        with server.connect(self.db_path) as conn:
+            adapter = server.adapter_from_settings(conn)
+
+        self.assertIsInstance(adapter, server.OpenAIAdapter)
+        self.assertEqual(adapter.model, "gpt-test")
+
+    def test_start_session_records_selected_provider_and_model(self):
+        payload = server.start_session(
+            provider="openai",
+            model="gpt-test",
+            db_path=self.db_path,
+        )
+
+        self.assertEqual(payload["session"]["model_provider"], "openai")
+        self.assertEqual(payload["session"]["model_name"], "gpt-test")
+
+    def test_openai_adapter_logs_payload_without_api_key(self):
+        class FakeHTTPResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self):
+                return json.dumps(
+                    {"choices": [{"message": {"content": "OpenAI response"}}]}
+                ).encode("utf-8")
+
+        captured = {}
+        original_urlopen = server.urlopen
+
+        def fake_urlopen(request, timeout):
+            captured["headers"] = dict(request.header_items())
+            captured["body"] = request.data.decode("utf-8")
+            return FakeHTTPResponse()
+
+        try:
+            server.urlopen = fake_urlopen
+            server.bootstrap(self.db_path)
+            with server.connect(self.db_path) as conn:
+                adapter = server.OpenAIAdapter(model="gpt-test", api_key="sk-secret")
+                text = adapter.chat(
+                    [{"role": "user", "content": "hello"}],
+                    purpose="reporter_question",
+                    session_id="session-1",
+                    conn=conn,
+                )
+                row = conn.execute(
+                    "SELECT provider, model_name, request_json FROM llm_calls"
+                ).fetchone()
+        finally:
+            server.urlopen = original_urlopen
+
+        self.assertEqual(text, "OpenAI response")
+        self.assertEqual(row["provider"], "openai")
+        self.assertEqual(row["model_name"], "gpt-test")
+        self.assertNotIn("sk-secret", row["request_json"])
+        self.assertNotIn("sk-secret", captured["body"])
+
 
 if __name__ == "__main__":
     unittest.main()
-

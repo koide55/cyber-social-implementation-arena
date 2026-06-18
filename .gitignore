@@ -1,3 +1,5 @@
 __pycache__/
 *.py[cod]
 webarena/*.sqlite3
+.env
+.DS_Store
