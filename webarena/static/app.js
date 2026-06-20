@@ -302,7 +302,7 @@ function renderSettings(settings) {
   els.providerSelect.value = settings.provider || "ollama";
   els.modelInput.value =
     els.providerSelect.value === "openai"
-      ? settings.openai_model || "gpt-4o-mini"
+      ? settings.openai_model || "gpt-5.5"
       : settings.ollama_model || "llama4";
   renderModelExamples();
   renderApiKeyState();
@@ -408,8 +408,11 @@ async function loadScenarios() {
     option.textContent = scenario.title;
     els.scenarioSelect.append(option);
   }
-  const selected = state.scenarios[0];
+  const selected =
+    state.scenarios.find((scenario) => scenario.id === data.default_scenario_id) ||
+    state.scenarios[0];
   if (selected) {
+    els.scenarioSelect.value = selected.id;
     renderScenarioMeta(selected);
     renderRubric(selected);
     renderProgress({
@@ -501,7 +504,7 @@ els.providerSelect.addEventListener("change", () => {
   if (state.settings) {
     els.modelInput.value =
       els.providerSelect.value === "openai"
-        ? state.settings.openai_model || "gpt-4o-mini"
+        ? state.settings.openai_model || "gpt-5.5"
         : state.settings.ollama_model || "llama4";
   }
   renderModelExamples();

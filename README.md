@@ -1,6 +1,7 @@
 # Cyber Social Implementation Arena MVP
 
-ローカルLLMを使った、サイバー社会実装力評価・訓練用の個人向けWebプロトタイプです。
+LLMを使った、サイバー社会実装力評価・訓練用の個人向けWebプロトタイプです。
+既定では練習用3問シナリオ、OpenAI ChatGPT、`gpt-5.5` を使います。
 
 ## 起動
 
@@ -18,7 +19,9 @@ docker compose -f docker-compose.preview.yml pull
 docker compose -f docker-compose.preview.yml up
 ```
 
-ブラウザで `http://127.0.0.1:8000` を開きます。
+ブラウザで `http://127.0.0.1:8000` を開きます。`.env.example` の
+`OPENAI_API_KEY`、`BASIC_AUTH_USERNAME`、`BASIC_AUTH_PASSWORD` は公開前に
+必ず自分の値へ変更してください。
 
 Pythonで直接起動する場合は、次のようにします。
 
@@ -40,17 +43,32 @@ OLLAMA_MODEL=llama4 python3 -m webarena.server --port 8000
 
 ## OpenAI ChatGPT
 
-OpenAI ChatGPTを使う場合は、画面左側で `OpenAI ChatGPT` を選び、モデル名を入力して、OpenAI APIキーを登録します。APIキーはブラウザのJavaScriptからOpenAIへ直接送られず、ローカルバックエンドだけが `https://api.openai.com/v1/chat/completions` に接続します。
+OpenAI ChatGPTを使う場合は、`.env` にAPIキーを設定するか、画面左側で `OpenAI ChatGPT` を選び、モデル名を入力して、OpenAI APIキーを登録します。APIキーはブラウザのJavaScriptからOpenAIへ直接送られず、ローカルバックエンドだけが `https://api.openai.com/v1/chat/completions` に接続します。
 
 OpenAI向けリクエストでは、`gpt-5.5` などデフォルト温度のみ対応するモデルとの互換性を優先し、`temperature` は明示指定しません。
 
 APIキーはローカルSQLiteに保存できます。環境変数を使う場合は次のように起動します。
 
 ```bash
-OPENAI_API_KEY=sk-... OPENAI_MODEL=gpt-4o-mini python3 -m webarena.server --port 8000
+OPENAI_API_KEY=sk-... OPENAI_MODEL=gpt-5.5 python3 -m webarena.server --port 8000
 ```
 
 環境変数 `OPENAI_API_KEY` がある場合は、画面で登録したキーより優先されます。
+
+## 既定値とBasic認証
+
+AWSなど外部からアクセスできる場所へ置く場合は、最低限Basic認証を有効にしてください。
+
+```env
+CYBER_ARENA_DEFAULT_SCENARIO_ID=practice_ai_interview_minimal
+CYBER_ARENA_DEFAULT_PROVIDER=openai
+OPENAI_MODEL=gpt-5.5
+OPENAI_API_KEY=sk-...
+BASIC_AUTH_USERNAME=arena
+BASIC_AUTH_PASSWORD=long-random-password
+```
+
+`BASIC_AUTH_USERNAME` と `BASIC_AUTH_PASSWORD` の両方が設定されている場合、`/healthz` を除く画面とAPIにBasic認証がかかります。APIキーはDockerイメージに含めず、AWS側の環境変数か `.env` で渡してください。
 
 PythonのCA証明書設定が欠けている環境では、バックエンドが `/etc/ssl/cert.pem` など既存のCA証明書束を自動利用します。明示したい場合は次のように起動できます。
 
@@ -62,13 +80,15 @@ Ollamaが未起動またはモデル未導入の場合でも、記者質問と�
 
 ## 実装範囲
 
-- 1シナリオ: 生成AIリスクに関するテレビ取材
-- 固定10問の状態機械
+- 複数シナリオ: 練習用、生成AI、病院、中小企業、学校、自治体、災害、研究、採用など
+- シナリオごとの固定質問数を持つ状態機械
 - プレイヤ回答のガードレール判定
 - SQLiteへのセッション、ターン、採点JSON保存
 - Ollama Adapterによるバックエンド経由のLLM呼び出し
 - OpenAI Chat Completions APIによるChatGPT利用
 - 画面からのプロバイダ・モデル変更とOpenAI APIキー登録
+- 練習用シナリオ、OpenAI、gpt-5.5 の既定設定
+- Basic認証による簡易アクセス制限
 - 競技開始前のLLM接続テスト
 - 10問完了後の採点結果表示
 - 研究分析向けJSONエクスポート

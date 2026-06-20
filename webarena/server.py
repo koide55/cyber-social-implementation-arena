@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hmac
 import json
 import mimetypes
 import os
@@ -26,9 +28,11 @@ MAX_ANSWER_CHARS = 1200
 QUESTIONING = "questioning"
 SCORING = "scoring"
 RESULT = "result"
-DEFAULT_PROVIDER = "ollama"
+DEFAULT_PROVIDER = "openai"
 DEFAULT_OLLAMA_MODEL = "llama4"
-DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_OPENAI_MODEL = "gpt-5.5"
+DEFAULT_SCENARIO_ID = "practice_ai_interview_minimal"
+DEFAULT_BASIC_AUTH_REALM = "Cyber Social Implementation Arena"
 PROVIDERS = {"ollama", "openai"}
 KNOWN_CA_FILES = (
     "/etc/ssl/cert.pem",
@@ -43,6 +47,15 @@ def utc_now() -> str:
 
 def default_db_path() -> Path:
     return Path(os.environ.get("CYBER_ARENA_DB", str(ROOT / "arena.sqlite3")))
+
+
+def default_provider_name() -> str:
+    provider = os.environ.get("CYBER_ARENA_DEFAULT_PROVIDER", DEFAULT_PROVIDER).strip()
+    return provider if provider in PROVIDERS else DEFAULT_PROVIDER
+
+
+def default_scenario_name() -> str:
+    return os.environ.get("CYBER_ARENA_DEFAULT_SCENARIO_ID", DEFAULT_SCENARIO_ID).strip()
 
 
 def default_https_context() -> ssl.SSLContext:
@@ -74,6 +87,34 @@ def describe_request_error(exc: BaseException) -> str:
             detail = ""
         return f"HTTP Error {exc.code}: {exc.reason}{detail}"
     return str(exc)
+
+
+def basic_auth_credentials() -> tuple[str, str]:
+    username = os.environ.get("BASIC_AUTH_USERNAME", "").strip()
+    password = os.environ.get("BASIC_AUTH_PASSWORD", "")
+    return username, password
+
+
+def basic_auth_enabled() -> bool:
+    username, password = basic_auth_credentials()
+    return bool(username and password)
+
+
+def validate_basic_auth_header(
+    header: str | None, expected_username: str, expected_password: str
+) -> bool:
+    if not header or not header.startswith("Basic "):
+        return False
+    try:
+        decoded = base64.b64decode(header[6:].strip(), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return False
+    username, separator, password = decoded.partition(":")
+    if not separator:
+        return False
+    return hmac.compare_digest(username, expected_username) and hmac.compare_digest(
+        password, expected_password
+    )
 
 
 class ArenaConnection(sqlite3.Connection):
@@ -251,6 +292,26 @@ def get_scenario(conn: sqlite3.Connection, scenario_id: str) -> dict[str, Any]:
     return json.loads(row["scenario_json"])
 
 
+def resolve_default_scenario_id(conn: sqlite3.Connection) -> str:
+    configured = get_setting(conn, "default_scenario_id", default_scenario_name())
+    for scenario_id in (configured, DEFAULT_SCENARIO_ID):
+        if not scenario_id:
+            continue
+        row = conn.execute("SELECT id FROM scenarios WHERE id = ?", (scenario_id,)).fetchone()
+        if row is not None:
+            return str(row["id"])
+    row = conn.execute("SELECT id FROM scenarios ORDER BY title LIMIT 1").fetchone()
+    if row is None:
+        raise ValueError("no scenarios are available")
+    return str(row["id"])
+
+
+def public_default_scenario_id(db_path: Path | None = None) -> str:
+    bootstrap(db_path)
+    with connect(db_path) as conn:
+        return resolve_default_scenario_id(conn)
+
+
 def list_scenarios(db_path: Path | None = None) -> list[dict[str, Any]]:
     bootstrap(db_path)
     with connect(db_path) as conn:
@@ -317,9 +378,9 @@ def mask_secret(value: str) -> str:
 def public_settings(db_path: Path | None = None) -> dict[str, Any]:
     bootstrap(db_path)
     with connect(db_path) as conn:
-        provider = get_setting(conn, "llm_provider", DEFAULT_PROVIDER)
+        provider = get_setting(conn, "llm_provider", default_provider_name())
         if provider not in PROVIDERS:
-            provider = DEFAULT_PROVIDER
+            provider = default_provider_name()
         ollama_model = get_setting(
             conn, "ollama_model", os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
         )
@@ -334,6 +395,7 @@ def public_settings(db_path: Path | None = None) -> dict[str, Any]:
             "provider": provider,
             "ollama_model": ollama_model,
             "openai_model": openai_model,
+            "default_scenario_id": resolve_default_scenario_id(conn),
             "openai_api_key_configured": bool(key_value),
             "openai_api_key_hint": mask_secret(key_value),
             "openai_api_key_source": key_source,
@@ -343,7 +405,7 @@ def public_settings(db_path: Path | None = None) -> dict[str, Any]:
             ],
             "model_examples": {
                 "ollama": [DEFAULT_OLLAMA_MODEL, "llama3.1", "mistral"],
-                "openai": [DEFAULT_OPENAI_MODEL, "gpt-4o", "gpt-5.5"],
+                "openai": [DEFAULT_OPENAI_MODEL, "gpt-5.4-nano", "gpt-4o-mini"],
             },
         }
 
@@ -354,6 +416,7 @@ def update_settings(body: dict[str, Any], db_path: Path | None = None) -> dict[s
     ollama_model = str(body.get("ollama_model", "")).strip()
     openai_model = str(body.get("openai_model", "")).strip()
     openai_api_key = str(body.get("openai_api_key", "")).strip()
+    default_scenario_id = str(body.get("default_scenario_id", "")).strip()
     clear_openai_api_key = bool(body.get("clear_openai_api_key", False))
 
     if provider and provider not in PROVIDERS:
@@ -362,6 +425,8 @@ def update_settings(body: dict[str, Any], db_path: Path | None = None) -> dict[s
         raise ValueError("ollama model name is too long")
     if openai_model and len(openai_model) > 120:
         raise ValueError("openai model name is too long")
+    if default_scenario_id and len(default_scenario_id) > 120:
+        raise ValueError("scenario id is too long")
 
     with connect(db_path) as conn:
         if provider:
@@ -374,6 +439,9 @@ def update_settings(body: dict[str, Any], db_path: Path | None = None) -> dict[s
             delete_setting(conn, "openai_api_key")
         elif openai_api_key:
             set_setting(conn, "openai_api_key", openai_api_key)
+        if default_scenario_id:
+            get_scenario(conn, default_scenario_id)
+            set_setting(conn, "default_scenario_id", default_scenario_id)
     return public_settings(db_path)
 
 
@@ -696,9 +764,9 @@ def adapter_from_settings(
     provider: str | None = None,
     model: str | None = None,
 ) -> ChatAdapter:
-    selected_provider = provider or get_setting(conn, "llm_provider", DEFAULT_PROVIDER)
+    selected_provider = provider or get_setting(conn, "llm_provider", default_provider_name())
     if selected_provider not in PROVIDERS:
-        selected_provider = DEFAULT_PROVIDER
+        selected_provider = default_provider_name()
     if selected_provider == "openai":
         selected_model = model or get_setting(
             conn, "openai_model", os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
@@ -968,7 +1036,7 @@ def public_session_payload(
 
 
 def start_session(
-    scenario_id: str = "ai_media_interview_basic",
+    scenario_id: str | None = None,
     difficulty: str = "normal",
     mode: str = "practice",
     provider: str | None = None,
@@ -981,7 +1049,8 @@ def start_session(
     session_id = str(uuid.uuid4())
     with connect(db_path) as conn:
         adapter = adapter or adapter_from_settings(conn, provider=provider, model=model)
-        adapter_provider = getattr(adapter, "provider", provider or DEFAULT_PROVIDER)
+        adapter_provider = getattr(adapter, "provider", provider or default_provider_name())
+        scenario_id = scenario_id or resolve_default_scenario_id(conn)
         scenario = get_scenario(conn, scenario_id)
         conn.execute(
             """
@@ -1021,7 +1090,7 @@ def answer_session(
         session = get_session(conn, session_id)
         adapter = adapter or adapter_from_settings(
             conn,
-            provider=session.get("model_provider", DEFAULT_PROVIDER),
+            provider=session.get("model_provider", default_provider_name()),
             model=session.get("model_name"),
         )
         if session["status"] == RESULT:
@@ -1401,7 +1470,7 @@ def score_session(
         session = get_session(conn, session_id)
         adapter = adapter or adapter_from_settings(
             conn,
-            provider=session.get("model_provider", DEFAULT_PROVIDER),
+            provider=session.get("model_provider", default_provider_name()),
             model=session.get("model_name"),
         )
         scenario = get_scenario(conn, session["scenario_id"])
@@ -1436,6 +1505,27 @@ class ArenaHandler(BaseHTTPRequestHandler):
     def send_error_json(self, status: HTTPStatus, message: str) -> None:
         self.send_json({"error": message, "status": status.value}, status.value)
 
+    def send_basic_auth_challenge(self) -> None:
+        body = b"Authentication required"
+        realm = os.environ.get("BASIC_AUTH_REALM", DEFAULT_BASIC_AUTH_REALM)
+        self.send_response(HTTPStatus.UNAUTHORIZED.value)
+        self.send_header("WWW-Authenticate", f'Basic realm="{realm}"')
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def request_is_authorized(self, path: str) -> bool:
+        if path == "/healthz":
+            return True
+        username, password = basic_auth_credentials()
+        if not username or not password:
+            return True
+        if validate_basic_auth_header(self.headers.get("Authorization"), username, password):
+            return True
+        self.send_basic_auth_challenge()
+        return False
+
     def read_json(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0:
@@ -1445,13 +1535,22 @@ class ArenaHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        if not self.request_is_authorized(path):
+            return
         try:
-            if path == "/health":
+            if path in ("/health", "/healthz"):
                 self.send_json({"ok": True, "time": utc_now()})
             elif path == "/api/settings":
                 self.send_json(public_settings(self.database_path))
             elif path == "/api/scenarios":
-                self.send_json({"scenarios": list_scenarios(self.database_path)})
+                self.send_json(
+                    {
+                        "scenarios": list_scenarios(self.database_path),
+                        "default_scenario_id": public_default_scenario_id(
+                            self.database_path
+                        ),
+                    }
+                )
             elif path.startswith("/api/sessions/"):
                 self.handle_session_get(path, parse_qs(parsed.query))
             elif path == "/" or path.startswith("/static/"):
@@ -1466,6 +1565,8 @@ class ArenaHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        if not self.request_is_authorized(path):
+            return
         try:
             if path == "/api/sessions":
                 body = self.read_json()
@@ -1478,7 +1579,7 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 with connect(self.database_path) as conn:
                     session_adapter = adapter_from_request(conn, body)
                 payload = start_session(
-                    body.get("scenario_id", "ai_media_interview_basic"),
+                    body.get("scenario_id") or None,
                     body.get("difficulty", "normal"),
                     body.get("mode", "practice"),
                     body.get("provider"),

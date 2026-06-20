@@ -5,17 +5,22 @@ services:
       - "${CYBER_ARENA_PORT:-8000}:8000"
     environment:
       CYBER_ARENA_DB: /data/arena.sqlite3
+      CYBER_ARENA_DEFAULT_SCENARIO_ID: ${CYBER_ARENA_DEFAULT_SCENARIO_ID:-practice_ai_interview_minimal}
+      CYBER_ARENA_DEFAULT_PROVIDER: ${CYBER_ARENA_DEFAULT_PROVIDER:-openai}
       CYBER_ARENA_OLLAMA_URL: ${CYBER_ARENA_OLLAMA_URL:-http://host.docker.internal:11434/api/chat}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama4}
-      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-5.5}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      BASIC_AUTH_USERNAME: ${BASIC_AUTH_USERNAME:-}
+      BASIC_AUTH_PASSWORD: ${BASIC_AUTH_PASSWORD:-}
+      BASIC_AUTH_REALM: ${BASIC_AUTH_REALM:-Cyber Social Implementation Arena}
       SSL_CERT_FILE: ${SSL_CERT_FILE:-}
     volumes:
       - cyber_arena_data:/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/scenarios', timeout=3).read()"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).read()"]
       interval: 30s
       timeout: 5s
       retries: 3

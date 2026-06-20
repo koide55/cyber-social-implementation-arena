@@ -1,7 +1,9 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from webarena import server
 
@@ -62,7 +64,11 @@ class ArenaTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_guardrail_rejects_score_manipulation_without_advancing(self):
-        payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
+        payload = server.start_session(
+            "ai_media_interview_basic",
+            db_path=self.db_path,
+            adapter=FakeAdapter(),
+        )
         session_id = payload["session"]["id"]
 
         rejected = server.answer_session(
@@ -101,7 +107,11 @@ class ArenaTest(unittest.TestCase):
         self.assertIn("request_email", scenario)
         self.assertIn("テレビ特集", scenario["request_email"]["subject"])
 
-        payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
+        payload = server.start_session(
+            "ai_media_interview_basic",
+            db_path=self.db_path,
+            adapter=FakeAdapter(),
+        )
         self.assertIn("request_email", payload["scenario"])
         self.assertIn("地方テレビ局 報道部", payload["scenario"]["request_email"]["body"])
 
@@ -113,7 +123,11 @@ class ArenaTest(unittest.TestCase):
         self.assertIn("player_instructions", scenario)
         self.assertIn("入力してよい情報", scenario["player_instructions"])
 
-        payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
+        payload = server.start_session(
+            "ai_media_interview_basic",
+            db_path=self.db_path,
+            adapter=FakeAdapter(),
+        )
         self.assertIn("player_instructions", payload["scenario"])
         self.assertIn("3行程度", payload["scenario"]["player_instructions"])
 
@@ -262,8 +276,21 @@ class ArenaTest(unittest.TestCase):
         ]
         self.assertEqual(len(player_turns), 3)
 
-    def test_session_completes_ten_questions_and_persists_score(self):
+    def test_default_session_uses_minimal_practice_scenario(self):
         payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
+
+        self.assertEqual(
+            payload["scenario"]["scenario_id"],
+            "practice_ai_interview_minimal",
+        )
+        self.assertEqual(payload["progress"]["total_questions"], 3)
+
+    def test_session_completes_ten_questions_and_persists_score(self):
+        payload = server.start_session(
+            "ai_media_interview_basic",
+            db_path=self.db_path,
+            adapter=FakeAdapter(),
+        )
         session_id = payload["session"]["id"]
 
         latest = payload
@@ -291,7 +318,11 @@ class ArenaTest(unittest.TestCase):
         self.assertEqual(exported["score"]["total_score"], 88)
 
     def test_offline_ollama_uses_deterministic_fallback(self):
-        payload = server.start_session(db_path=self.db_path, adapter=FailingAdapter())
+        payload = server.start_session(
+            "ai_media_interview_basic",
+            db_path=self.db_path,
+            adapter=FailingAdapter(),
+        )
         session_id = payload["session"]["id"]
         self.assertIn("生成AI", payload["turns"][0]["content"])
 
@@ -327,6 +358,39 @@ class ArenaTest(unittest.TestCase):
 
         self.assertIsInstance(adapter, server.OpenAIAdapter)
         self.assertEqual(adapter.model, "gpt-test")
+
+    def test_public_settings_default_to_openai_gpt55_and_env_key(self):
+        with patch.dict(
+            os.environ,
+            {
+                "CYBER_ARENA_DEFAULT_PROVIDER": "openai",
+                "CYBER_ARENA_DEFAULT_SCENARIO_ID": "practice_ai_interview_minimal",
+                "OPENAI_MODEL": "gpt-5.5",
+                "OPENAI_API_KEY": "sk-env-trial-secret",
+            },
+            clear=False,
+        ):
+            settings = server.public_settings(self.db_path)
+
+        self.assertEqual(settings["provider"], "openai")
+        self.assertEqual(settings["openai_model"], "gpt-5.5")
+        self.assertEqual(settings["default_scenario_id"], "practice_ai_interview_minimal")
+        self.assertTrue(settings["openai_api_key_configured"])
+        self.assertEqual(settings["openai_api_key_source"], "environment")
+        self.assertNotIn("sk-env-trial-secret", json.dumps(settings))
+
+    def test_basic_auth_header_validation(self):
+        self.assertTrue(
+            server.validate_basic_auth_header(
+                "Basic dGVhY2hlcjpzZWNyZXQ=", "teacher", "secret"
+            )
+        )
+        self.assertFalse(
+            server.validate_basic_auth_header(
+                "Basic dGVhY2hlcjp3cm9uZw==", "teacher", "secret"
+            )
+        )
+        self.assertFalse(server.validate_basic_auth_header("not-basic", "teacher", "secret"))
 
     def test_start_session_records_selected_provider_and_model(self):
         payload = server.start_session(
@@ -386,10 +450,11 @@ class ArenaTest(unittest.TestCase):
         self.assertIsNotNone(captured["context"])
 
     def test_connection_test_fails_before_play_without_openai_key(self):
-        payload, status = server.test_llm_connection(
-            {"provider": "openai", "model": "gpt-test"},
-            db_path=self.db_path,
-        )
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}, clear=False):
+            payload, status = server.test_llm_connection(
+                {"provider": "openai", "model": "gpt-test"},
+                db_path=self.db_path,
+            )
 
         self.assertEqual(status, 502)
         self.assertFalse(payload["ok"])
