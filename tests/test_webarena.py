@@ -225,6 +225,43 @@ class ArenaTest(unittest.TestCase):
                 self.assertIn(must_cover, full["must_cover"])
                 self.assertIn(question, server.fallback_question(full, 0, None))
 
+    def test_minimal_practice_scenario_completes_in_three_questions(self):
+        scenarios = server.list_scenarios(db_path=self.db_path)
+        scenario = next(
+            item for item in scenarios if item["id"] == "practice_ai_interview_minimal"
+        )
+        self.assertIn("練習用", scenario["title"])
+        self.assertIn("操作練習用", scenario["guardrail_warning"])
+
+        with server.connect(self.db_path) as conn:
+            full = server.get_scenario(conn, "practice_ai_interview_minimal")
+        self.assertEqual(len(full["question_plan"]), 3)
+        self.assertIn("短く結論から答える", full["must_cover"])
+        self.assertIn("生成AIを使うとき", server.fallback_question(full, 0, None))
+
+        payload = server.start_session(
+            "practice_ai_interview_minimal",
+            db_path=self.db_path,
+            adapter=FakeAdapter(),
+        )
+        session_id = payload["session"]["id"]
+        latest = payload
+        for _ in range(3):
+            latest = server.answer_session(
+                session_id,
+                "結論として、AIは便利ですが確認が必要です。例えば調べ物では公式情報と見比べます。次に、個人情報を入れず、分からない点は確認します。",
+                db_path=self.db_path,
+                adapter=FakeAdapter(),
+            )
+
+        self.assertTrue(latest["completed"])
+        self.assertEqual(latest["progress"]["total_questions"], 3)
+        exported = server.export_session(session_id, db_path=self.db_path)
+        player_turns = [
+            turn for turn in exported["turns"] if turn["speaker"] == "player"
+        ]
+        self.assertEqual(len(player_turns), 3)
+
     def test_session_completes_ten_questions_and_persists_score(self):
         payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
         session_id = payload["session"]["id"]
