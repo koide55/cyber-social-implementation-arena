@@ -276,6 +276,41 @@ class ArenaTest(unittest.TestCase):
         ]
         self.assertEqual(len(player_turns), 3)
 
+    def test_sqlite_uses_wal_and_busy_timeout(self):
+        server.bootstrap(self.db_path)
+
+        with server.connect(self.db_path) as conn:
+            journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+
+        self.assertEqual(str(journal_mode).lower(), "wal")
+        self.assertGreaterEqual(int(busy_timeout), 30000)
+
+    def test_bootstrap_loads_scenarios_once_per_database(self):
+        key = server.bootstrap_cache_key(self.db_path)
+        with server._BOOTSTRAP_LOCK:
+            server._BOOTSTRAPPED_DB_KEYS.discard(key)
+
+        original_load_scenario_files = server.load_scenario_files
+        calls = 0
+
+        def wrapped_load_scenario_files():
+            nonlocal calls
+            calls += 1
+            return original_load_scenario_files()
+
+        try:
+            server.load_scenario_files = wrapped_load_scenario_files
+            server.list_scenarios(db_path=self.db_path)
+            server.public_settings(self.db_path)
+            server.start_session(db_path=self.db_path, adapter=FakeAdapter())
+        finally:
+            server.load_scenario_files = original_load_scenario_files
+            with server._BOOTSTRAP_LOCK:
+                server._BOOTSTRAPPED_DB_KEYS.discard(key)
+
+        self.assertEqual(calls, 1)
+
     def test_default_session_uses_minimal_practice_scenario(self):
         payload = server.start_session(db_path=self.db_path, adapter=FakeAdapter())
 

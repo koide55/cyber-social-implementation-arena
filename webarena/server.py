@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import ssl
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -33,7 +34,10 @@ DEFAULT_OLLAMA_MODEL = "llama4"
 DEFAULT_OPENAI_MODEL = "gpt-5.5"
 DEFAULT_SCENARIO_ID = "practice_ai_interview_minimal"
 DEFAULT_BASIC_AUTH_REALM = "Cyber Social Implementation Arena"
+DEFAULT_SQLITE_TIMEOUT_SECONDS = 30.0
 PROVIDERS = {"ollama", "openai"}
+_BOOTSTRAP_LOCK = threading.RLock()
+_BOOTSTRAPPED_DB_KEYS: set[str] = set()
 KNOWN_CA_FILES = (
     "/etc/ssl/cert.pem",
     "/opt/homebrew/etc/openssl@3/cert.pem",
@@ -56,6 +60,17 @@ def default_provider_name() -> str:
 
 def default_scenario_name() -> str:
     return os.environ.get("CYBER_ARENA_DEFAULT_SCENARIO_ID", DEFAULT_SCENARIO_ID).strip()
+
+
+def sqlite_timeout_seconds() -> float:
+    raw = os.environ.get("CYBER_ARENA_SQLITE_TIMEOUT_SECONDS", "")
+    if not raw:
+        return DEFAULT_SQLITE_TIMEOUT_SECONDS
+    try:
+        timeout = float(raw)
+    except ValueError:
+        return DEFAULT_SQLITE_TIMEOUT_SECONDS
+    return max(1.0, timeout)
 
 
 def default_https_context() -> ssl.SSLContext:
@@ -128,14 +143,19 @@ class ArenaConnection(sqlite3.Connection):
 def connect(db_path: Path | None = None) -> sqlite3.Connection:
     path = db_path or default_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, factory=ArenaConnection)
+    timeout = sqlite_timeout_seconds()
+    conn = sqlite3.connect(path, timeout=timeout, factory=ArenaConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+    conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
 
 def init_db(db_path: Path | None = None) -> None:
     with connect(db_path) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS scenarios (
@@ -238,7 +258,20 @@ def load_scenario_files() -> list[dict[str, Any]]:
     return scenarios
 
 
-def bootstrap(db_path: Path | None = None) -> None:
+def bootstrap_cache_key(db_path: Path | None = None) -> str:
+    return str((db_path or default_db_path()).expanduser().resolve())
+
+
+def bootstrap(db_path: Path | None = None, *, force: bool = False) -> None:
+    key = bootstrap_cache_key(db_path)
+    with _BOOTSTRAP_LOCK:
+        if not force and key in _BOOTSTRAPPED_DB_KEYS:
+            return
+        bootstrap_uncached(db_path)
+        _BOOTSTRAPPED_DB_KEYS.add(key)
+
+
+def bootstrap_uncached(db_path: Path | None = None) -> None:
     init_db(db_path)
     now = utc_now()
     with connect(db_path) as conn:
