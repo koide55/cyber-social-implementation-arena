@@ -1,0 +1,13 @@
+[
+  { "id": "basics", "label": "入門・練習", "order": 0 },
+  { "id": "healthcare", "label": "医療", "order": 10 },
+  { "id": "education", "label": "教育・学校", "order": 20 },
+  { "id": "government", "label": "自治体・公共", "order": 30 },
+  { "id": "business", "label": "中小企業・産業", "order": 40 },
+  { "id": "finance_fraud", "label": "金融・詐欺対策", "order": 50 },
+  { "id": "hr_hiring", "label": "採用・人事", "order": 60 },
+  { "id": "marketing_ads", "label": "広告・マーケティング", "order": 70 },
+  { "id": "research_academia", "label": "研究・学術", "order": 80 },
+  { "id": "disaster_crisis", "label": "災害・防災", "order": 90 },
+  { "id": "other", "label": "その他", "order": 999 }
+]

@@ -1,6 +1,7 @@
 {
   "scenario_id": "practice_ai_interview_minimal",
   "scenario_version": "1.0.0",
+  "category": "basics",
   "title": "練習用：生成AIインタビューの基本操作",
   "description": "画面の流れ、依頼メール・プレイヤ指示の参照、短い回答、AI採点までを試すための最小限の練習シナリオ。",
   "player_role": "生成AIの基本的な使い方を説明する練習者",

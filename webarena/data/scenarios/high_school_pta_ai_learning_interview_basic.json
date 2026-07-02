@@ -1,6 +1,7 @@
 {
   "scenario_id": "high_school_pta_ai_learning_interview_basic",
   "scenario_version": "1.0.0",
+  "category": "education",
   "title": "AIはズルか、学びの道具か――高校・家庭で考える生成AIとの付き合い方",
   "description": "高校PTAのインタビューに対し、生徒による生成AI利用を単純な禁止・容認の二択にせず、学習目的、課題ルール、出力確認、利用の明示、個人情報、公平性、評価方法の観点から、保護者・教員・高校生にも分かりやすく説明するシナリオ。",
   "player_role": "生成AIリテラシー、情報教育、学習評価、サイバーセキュリティに詳しい大学教員・専門家",

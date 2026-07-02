@@ -1,6 +1,7 @@
 {
   "scenario_id": "hospital_cyber_resilience_interview_basic",
   "scenario_version": "1.0.0",
+  "category": "healthcare",
   "title": "AI時代に医療を止めない――病院のサイバーセキュリティと事業継続",
   "description": "医療情報専門メディアの取材に対し、AI時代のサイバー攻撃の変化、病院特有のリスク、患者安全と医療継続を中心とした備えを、非専門家にも分かりやすく説明するシナリオ。",
   "player_role": "医療分野のサイバーセキュリティ、インシデント対応、事業継続に詳しい大学教員・専門家",

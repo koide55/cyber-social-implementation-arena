@@ -25,6 +25,8 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / "static"
 SCENARIO_DIR = ROOT / "data" / "scenarios"
+CATEGORY_FILE = ROOT / "data" / "categories.json"
+DEFAULT_CATEGORY_ID = "other"
 MAX_ANSWER_CHARS = 1200
 QUESTIONING = "questioning"
 SCORING = "scoring"
@@ -250,11 +252,27 @@ def ensure_column(
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+def load_categories() -> list[dict[str, Any]]:
+    with CATEGORY_FILE.open(encoding="utf-8") as fh:
+        categories = json.load(fh)
+    return sorted(categories, key=lambda category: category.get("order", 0))
+
+
 def load_scenario_files() -> list[dict[str, Any]]:
+    valid_category_ids = {category["id"] for category in load_categories()}
     scenarios: list[dict[str, Any]] = []
     for path in sorted(SCENARIO_DIR.glob("*.json")):
         with path.open(encoding="utf-8") as fh:
-            scenarios.append(json.load(fh))
+            scenario = json.load(fh)
+        category = scenario.get("category")
+        if category not in valid_category_ids:
+            if category:
+                print(
+                    f"warning: unknown category '{category}' in {path.name}, "
+                    f"falling back to '{DEFAULT_CATEGORY_ID}'"
+                )
+            scenario["category"] = DEFAULT_CATEGORY_ID
+        scenarios.append(scenario)
     return scenarios
 
 
@@ -361,6 +379,7 @@ def list_scenarios(db_path: Path | None = None) -> list[dict[str, Any]]:
             scenarios.append(
                 {
                     "id": scenario["scenario_id"],
+                    "category": scenario.get("category", DEFAULT_CATEGORY_ID),
                     "title": scenario["title"],
                     "description": scenario.get("description", ""),
                     "player_role": scenario["player_role"],
@@ -1579,6 +1598,7 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 self.send_json(
                     {
                         "scenarios": list_scenarios(self.database_path),
+                        "categories": load_categories(),
                         "default_scenario_id": public_default_scenario_id(
                             self.database_path
                         ),

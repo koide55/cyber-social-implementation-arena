@@ -1,6 +1,7 @@
 {
   "scenario_id": "research_ai_integrity_interview_intermediate",
   "scenario_version": "1.0.0",
+  "category": "research_academia",
   "title": "研究に生成AIをどこまで使うか――未発表データ・引用・著者責任",
   "description": "大学・研究機関で生成AIを利用する場面において、研究補助としての価値を認めつつ、未発表データ、個人情報、引用、コード、査読秘密、利用開示、再現性、著者責任を整理して説明する練習。",
   "player_role": "研究倫理、研究情報管理、生成AIリテラシー、サイバーセキュリティに詳しい大学教員・専門家",

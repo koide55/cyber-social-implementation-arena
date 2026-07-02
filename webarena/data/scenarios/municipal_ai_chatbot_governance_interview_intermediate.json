@@ -1,6 +1,7 @@
 {
   "scenario_id": "municipal_ai_chatbot_governance_interview_intermediate",
   "scenario_version": "1.0.0",
+  "category": "government",
   "title": "自治体AIチャットボットは住民を助けられるか――誤案内・個人情報・説明責任",
   "description": "自治体が住民向け生成AIチャットボットを導入する場面で、利便性と公共サービス上のリスクを両立して説明し、誤案内、個人情報、人への引継ぎ、アクセシビリティ、責任と救済を具体化する練習。",
   "player_role": "自治体DX、公共分野のAIガバナンス、情報システム、サイバーセキュリティに詳しい大学教員・専門家",
