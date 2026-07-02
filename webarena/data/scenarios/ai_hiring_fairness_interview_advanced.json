@@ -1,6 +1,7 @@
 {
   "scenario_id": "ai_hiring_fairness_interview_advanced",
   "scenario_version": "1.0.0",
+  "category": "hr_hiring",
   "title": "AIは人を公平に選べるか――採用・評価における偏り、説明、責任",
   "description": "採用活動でAIを利用する場面において、効率化の価値を認めつつ、職務関連性、偏り、個人情報、障害等への配慮、人による確認、説明・異議申立て、ベンダー管理、雇用主責任を説明する練習。",
   "player_role": "AIガバナンス、情報管理、採用・人事リスク、公平性、サイバーセキュリティに詳しい大学教員・専門家",

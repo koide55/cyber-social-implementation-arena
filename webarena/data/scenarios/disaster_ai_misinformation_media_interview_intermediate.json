@@ -1,6 +1,7 @@
 {
   "scenario_id": "disaster_ai_misinformation_media_interview_intermediate",
   "scenario_version": "1.0.0",
+  "category": "disaster_crisis",
   "title": "災害時の画像を信じる前に――AI偽情報と善意の拡散を防ぐ",
   "description": "災害時にAI生成画像、加工画像、古い画像の再利用、偽の行政情報が広がる場面で、迅速な情報共有と確認、被災者保護、訂正、公式情報への接続を両立して説明する練習。",
   "player_role": "災害情報、リスクコミュニケーション、サイバーセキュリティ、AIリテラシーに詳しい大学教員・専門家",

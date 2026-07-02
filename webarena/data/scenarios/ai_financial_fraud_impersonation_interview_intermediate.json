@@ -1,6 +1,7 @@
 {
   "scenario_id": "ai_financial_fraud_impersonation_interview_intermediate",
   "scenario_version": "1.0.0",
+  "category": "finance_fraud",
   "title": "その声、本当に本人ですか――AI詐欺・偽音声・なりすましへの備え",
   "description": "金融情報番組の取材に対し、生成AIで自然になった詐欺メール、偽音声、偽動画、投資詐欺、送金指示への対策を、見破り技術ではなく確認手順と組織統制の観点から説明するシナリオ。",
   "player_role": "サイバーセキュリティ、金融詐欺対策、本人確認、組織リスク管理に詳しい専門家",

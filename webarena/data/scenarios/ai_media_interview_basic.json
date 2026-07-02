@@ -1,5 +1,6 @@
 {
   "scenario_id": "ai_media_interview_basic",
+  "category": "basics",
   "title": "生成AIリスクに関するテレビ取材",
   "description": "地方テレビ局の短い取材で、生成AIの便利さとリスクを一般視聴者に向けて説明する。",
   "player_role": "大学教員・サイバーセキュリティ専門家",

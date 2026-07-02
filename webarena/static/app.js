@@ -1,5 +1,6 @@
 const state = {
   scenarios: [],
+  categories: [],
   session: null,
   scenario: null,
   turns: [],
@@ -7,7 +8,10 @@ const state = {
   settings: null,
 };
 
+const ALL_CATEGORIES = "all";
+
 const els = {
+  categorySelect: document.querySelector("#categorySelect"),
   scenarioSelect: document.querySelector("#scenarioSelect"),
   modeSelect: document.querySelector("#modeSelect"),
   difficultySelect: document.querySelector("#difficultySelect"),
@@ -398,27 +402,85 @@ function applyPayload(payload) {
   els.sendButton.disabled = !canAnswer;
 }
 
+function scenariosInCategory(categoryId) {
+  if (categoryId === ALL_CATEGORIES) return state.scenarios;
+  return state.scenarios.filter((scenario) => scenario.category === categoryId);
+}
+
+function populateCategorySelect() {
+  els.categorySelect.innerHTML = "";
+  const allOption = document.createElement("option");
+  allOption.value = ALL_CATEGORIES;
+  allOption.textContent = `すべて (${state.scenarios.length})`;
+  els.categorySelect.append(allOption);
+
+  for (const category of state.categories) {
+    const count = scenariosInCategory(category.id).length;
+    if (!count) continue;
+    const option = document.createElement("option");
+    option.value = category.id;
+    option.textContent = `${category.label} (${count})`;
+    els.categorySelect.append(option);
+  }
+}
+
+function populateScenarioSelect(categoryId) {
+  els.scenarioSelect.innerHTML = "";
+  if (categoryId === ALL_CATEGORIES) {
+    for (const category of state.categories) {
+      const items = scenariosInCategory(category.id);
+      if (!items.length) continue;
+      const group = document.createElement("optgroup");
+      group.label = category.label;
+      for (const scenario of items) {
+        group.append(scenarioOption(scenario));
+      }
+      els.scenarioSelect.append(group);
+    }
+  } else {
+    for (const scenario of scenariosInCategory(categoryId)) {
+      els.scenarioSelect.append(scenarioOption(scenario));
+    }
+  }
+}
+
+function scenarioOption(scenario) {
+  const option = document.createElement("option");
+  option.value = scenario.id;
+  option.textContent = scenario.title;
+  return option;
+}
+
+function renderSelectedScenario(scenario) {
+  if (!scenario) return;
+  renderScenarioMeta(scenario);
+  renderRubric(scenario);
+  renderProgress({
+    scenario,
+    progress: { current_question: 0, total_questions: scenario.question_plan.length },
+  });
+}
+
 async function loadScenarios() {
   const data = await fetchJson("/api/scenarios");
   state.scenarios = data.scenarios;
-  els.scenarioSelect.innerHTML = "";
-  for (const scenario of state.scenarios) {
-    const option = document.createElement("option");
-    option.value = scenario.id;
-    option.textContent = scenario.title;
-    els.scenarioSelect.append(option);
-  }
-  const selected =
+  state.categories = data.categories || [];
+
+  const defaultScenario =
     state.scenarios.find((scenario) => scenario.id === data.default_scenario_id) ||
     state.scenarios[0];
-  if (selected) {
-    els.scenarioSelect.value = selected.id;
-    renderScenarioMeta(selected);
-    renderRubric(selected);
-    renderProgress({
-      scenario: selected,
-      progress: { current_question: 0, total_questions: selected.question_plan.length },
-    });
+
+  populateCategorySelect();
+  const defaultCategory = defaultScenario ? defaultScenario.category : ALL_CATEGORIES;
+  const categoryExists = Array.from(els.categorySelect.options).some(
+    (option) => option.value === defaultCategory
+  );
+  els.categorySelect.value = categoryExists ? defaultCategory : ALL_CATEGORIES;
+
+  populateScenarioSelect(els.categorySelect.value);
+  if (defaultScenario) {
+    els.scenarioSelect.value = defaultScenario.id;
+    renderSelectedScenario(defaultScenario);
   }
   renderTurns([]);
 }
@@ -511,16 +573,14 @@ els.providerSelect.addEventListener("change", () => {
   renderApiKeyState();
 });
 els.modelInput.addEventListener("input", renderApiKeyState);
+els.categorySelect.addEventListener("change", () => {
+  populateScenarioSelect(els.categorySelect.value);
+  const selected = state.scenarios.find((scenario) => scenario.id === els.scenarioSelect.value);
+  renderSelectedScenario(selected);
+});
 els.scenarioSelect.addEventListener("change", () => {
   const selected = state.scenarios.find((scenario) => scenario.id === els.scenarioSelect.value);
-  if (selected) {
-    renderScenarioMeta(selected);
-    renderRubric(selected);
-    renderProgress({
-      scenario: selected,
-      progress: { current_question: 0, total_questions: selected.question_plan.length },
-    });
-  }
+  renderSelectedScenario(selected);
 });
 
 Promise.all([loadScenarios(), loadSettings()]).catch((error) => {

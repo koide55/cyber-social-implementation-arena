@@ -131,6 +131,39 @@ class ArenaTest(unittest.TestCase):
         self.assertIn("player_instructions", payload["scenario"])
         self.assertIn("3行程度", payload["scenario"]["player_instructions"])
 
+    def test_all_scenario_files_declare_a_known_category(self):
+        category_ids = {category["id"] for category in server.load_categories()}
+        self.assertIn(server.DEFAULT_CATEGORY_ID, category_ids)
+
+        for scenario in server.load_scenario_files():
+            self.assertIn(
+                scenario["category"],
+                category_ids,
+                msg=f"{scenario['scenario_id']} has an unknown category",
+            )
+
+    def test_unknown_scenario_category_falls_back_to_other(self):
+        with patch.object(
+            server, "load_categories", return_value=[{"id": "other", "label": "その他", "order": 999}]
+        ):
+            scenarios = server.load_scenario_files()
+        self.assertTrue(scenarios)
+        self.assertTrue(
+            all(scenario["category"] == server.DEFAULT_CATEGORY_ID for scenario in scenarios)
+        )
+
+    def test_scenario_list_and_api_expose_category(self):
+        scenarios = server.list_scenarios(db_path=self.db_path)
+        by_id = {item["id"]: item for item in scenarios}
+        self.assertEqual(
+            by_id["hospital_cyber_resilience_interview_basic"]["category"], "healthcare"
+        )
+        self.assertEqual(by_id["practice_ai_interview_minimal"]["category"], "basics")
+
+        categories = server.load_categories()
+        self.assertEqual(categories[0]["id"], "basics")
+        self.assertTrue(all("label" in category for category in categories))
+
     def test_hospital_scenario_payload_and_fallback_question(self):
         scenarios = server.list_scenarios(db_path=self.db_path)
         scenario = next(

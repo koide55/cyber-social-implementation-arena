@@ -1,6 +1,7 @@
 {
   "scenario_id": "generative_ai_advertising_rights_interview_intermediate",
   "scenario_version": "1.0.0",
+  "category": "marketing_ads",
   "title": "AI広告はどこまで使えるか――権利・炎上・機密情報を守る制作ルール",
   "description": "広告・クリエイティブ業界誌の取材に対し、生成AIによる文章・画像・音声・動画制作の価値と、著作権、肖像・声、ブランド、差別表現、クライアント機密、契約、公開前審査の注意点を説明するシナリオ。",
   "player_role": "生成AI活用、情報リスク管理、広告制作ガバナンス、サイバーセキュリティに詳しい大学教員・専門家",
