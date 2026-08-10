@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import hmac
 import json
 import mimetypes
@@ -662,6 +663,9 @@ class InferenceQueue:
         self._next_ticket = 0
         self._serving = 0
         self._abandoned: set[int] = set()
+        # 空いている枠の番号。枠は推論の口（GPU）に対応させる。
+        # 番号を配ることで、2枚差しのときに片方だけが使われるのを防ぐ。
+        self._free_slots = list(range(self.limit))
         self._running = 0
         self._waiting = 0
         self._admitted = 0
@@ -674,8 +678,8 @@ class InferenceQueue:
             self._abandoned.discard(self._serving)
             self._serving += 1
 
-    def acquire(self) -> float:
-        """自分の順番が来るまで待つ。待った秒数を返す。"""
+    def acquire(self) -> int:
+        """自分の順番が来るまで待つ。使ってよい枠の番号を返す。"""
         with self._cond:
             if self._waiting >= self.max_depth:
                 self._rejected += 1
@@ -690,8 +694,9 @@ class InferenceQueue:
             deadline = started + self.max_wait
             while True:
                 self._skip_abandoned()
-                if self._serving == ticket and self._running < self.limit:
+                if self._serving == ticket and self._free_slots:
                     waited = time.monotonic() - started
+                    slot = self._free_slots.pop(0)
                     self._serving += 1
                     self._waiting -= 1
                     self._running += 1
@@ -699,7 +704,7 @@ class InferenceQueue:
                     self._wait_total += waited
                     self._wait_max = max(self._wait_max, waited)
                     self._cond.notify_all()
-                    return waited
+                    return slot
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self._waiting -= 1
@@ -713,17 +718,18 @@ class InferenceQueue:
                     )
                 self._cond.wait(remaining)
 
-    def release(self) -> None:
+    def release(self, slot: int) -> None:
         with self._cond:
             self._running -= 1
+            self._free_slots.append(slot)
             self._cond.notify_all()
 
-    def run(self, work: Callable[[], Any]) -> Any:
-        self.acquire()
+    def run(self, work: Callable[[int], Any]) -> Any:
+        slot = self.acquire()
         try:
-            return work()
+            return work(slot)
         finally:
-            self.release()
+            self.release(slot)
 
     def stats(self) -> dict[str, Any]:
         with self._cond:
@@ -849,9 +855,25 @@ class OllamaAdapter(ChatAdapter):
             "CYBER_ARENA_LLM_TIMEOUT", 300.0, 10.0
         )
         self.model = model or os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
-        self.endpoint = endpoint or os.environ.get(
-            "CYBER_ARENA_OLLAMA_URL", "http://127.0.0.1:11434/api/chat"
-        )
+        # GPU が複数あるときは、カードごとに Ollama を立てて口を並べる。
+        # 大きな1台に見せかけるより、1枚に1つ載せて並べるほうが速い
+        # （層を分割すると、収まるモデルでもかえって遅くなる）。
+        self.endpoints = split_endpoints(
+            endpoint or os.environ.get("CYBER_ARENA_OLLAMA_URL", "")
+        ) or ["http://127.0.0.1:11434/api/chat"]
+        self.endpoint = self.endpoints[0]
+
+    def with_slot(self, slot: int) -> "OllamaAdapter":
+        """列が配った枠の番号で、使う口を決める。
+
+        枠の数と口の数を揃えておけば、同時に走る推論は必ず別の口に散る。
+        巡回だけだと、遅い推論があったときに同じ口へ2件行くことがある。
+        """
+        if len(self.endpoints) < 2:
+            return self
+        bound = copy.copy(self)
+        bound.endpoint = self.endpoints[slot % len(self.endpoints)]
+        return bound
 
     def chat(
         self,
@@ -1014,6 +1036,11 @@ def strict_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return copied
 
 
+def split_endpoints(raw: str) -> list[str]:
+    """カンマ区切りで複数の口を書けるようにする。"""
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
 class QueuedAdapter(ChatAdapter):
     """推論を順番待ちの列に通す。
 
@@ -1028,7 +1055,12 @@ class QueuedAdapter(ChatAdapter):
         self.model = getattr(inner, "model", "")
 
     def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
-        return self.queue.run(lambda: self.inner.chat(messages, **kwargs))
+        def call(slot: int) -> str:
+            bind = getattr(self.inner, "with_slot", None)
+            target = bind(slot) if bind else self.inner
+            return target.chat(messages, **kwargs)
+
+        return self.queue.run(call)
 
 
 def queued(adapter: ChatAdapter) -> ChatAdapter:
@@ -2594,7 +2626,10 @@ def main() -> None:
     bootstrap(args.db)
     stale = requeue_stale_observation_jobs(args.db)
     if stale:
-        print(f"Requeued {stale} observation job(s) left running by a previous run.")
+        print(
+            f"Requeued {stale} observation job(s) left running by a previous run.",
+            flush=True,
+        )
     workers = [
         ObservationWorker(args.db)
         for _ in range(env_int("CYBER_ARENA_OBSERVATION_WORKERS", 1, 1))
@@ -2604,13 +2639,31 @@ def main() -> None:
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(args.db))
     queue = inference_queue()
-    print(f"Cyber Social Implementation Arena: http://{args.host}:{args.port}")
-    print("LLM endpoints are used only by the backend adapter.")
+    endpoints = split_endpoints(os.environ.get("CYBER_ARENA_OLLAMA_URL", "")) or [
+        "http://127.0.0.1:11434/api/chat"
+    ]
+    # 起動時に必ず出す。2枚差しの口が両方つながっているかを、
+    # ここで確かめられないと、片方だけ使って気づかないことになる。
+    print(
+        f"Cyber Social Implementation Arena: http://{args.host}:{args.port}",
+        flush=True,
+    )
     print(
         f"Inference queue: {queue.limit} concurrent, "
         f"max wait {queue.max_wait:.0f}s, max depth {queue.max_depth}; "
-        f"{len(workers)} observation worker(s)."
+        f"{len(workers)} observation worker(s).",
+        flush=True,
     )
+    print(f"Ollama endpoints ({len(endpoints)}):", flush=True)
+    for index, url in enumerate(endpoints):
+        print(f"  slot {index}: {url}", flush=True)
+    if len(endpoints) > queue.limit:
+        print(
+            f"  warning: {len(endpoints)} endpoints but only {queue.limit} "
+            f"concurrent slot(s) — set CYBER_ARENA_INFERENCE_LIMIT to "
+            f"{len(endpoints)} so every endpoint is used.",
+            flush=True,
+        )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

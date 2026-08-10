@@ -843,7 +843,7 @@ class InferenceQueueTests(unittest.TestCase):
             with lock:
                 live[0] -= 1
 
-        threads = [threading.Thread(target=queue.run, args=(work,)) for _ in range(8)]
+        threads = [threading.Thread(target=queue.run, args=(lambda slot: work(),)) for _ in range(8)]
         for t in threads:
             t.start()
         time.sleep(0.3)
@@ -864,13 +864,13 @@ class InferenceQueueTests(unittest.TestCase):
         def hold():
             gate.wait(5.0)
 
-        holder = threading.Thread(target=queue.run, args=(hold,))
+        holder = threading.Thread(target=queue.run, args=(lambda slot: hold(),))
         holder.start()
         time.sleep(0.2)
 
         def worker(n):
             started.append(n)
-            queue.run(lambda: order.append(n))
+            queue.run(lambda slot: order.append(n))
 
         threads = []
         for n in range(6):
@@ -890,7 +890,7 @@ class InferenceQueueTests(unittest.TestCase):
         queue = server.InferenceQueue(limit=1, max_wait=10.0, max_depth=2)
         gate = threading.Event()
         threads = [
-            threading.Thread(target=queue.run, args=(lambda: gate.wait(5.0),))
+            threading.Thread(target=queue.run, args=(lambda slot: gate.wait(5.0),))
             for _ in range(3)
         ]
         for t in threads:
@@ -907,7 +907,7 @@ class InferenceQueueTests(unittest.TestCase):
     def test_waiting_too_long_gives_up_instead_of_degrading(self):
         queue = server.InferenceQueue(limit=1, max_wait=0.2, max_depth=50)
         gate = threading.Event()
-        holder = threading.Thread(target=queue.run, args=(lambda: gate.wait(5.0),))
+        holder = threading.Thread(target=queue.run, args=(lambda slot: gate.wait(5.0),))
         holder.start()
         time.sleep(0.1)
         with self.assertRaises(server.QueueFullError):
@@ -915,13 +915,13 @@ class InferenceQueueTests(unittest.TestCase):
         gate.set()
         holder.join(5.0)
         # 諦めた人が抜けても、後ろの人は詰まらない
-        self.assertEqual(queue.run(lambda: "ok"), "ok")
+        self.assertEqual(queue.run(lambda slot: "ok"), "ok")
 
     def test_giving_up_does_not_block_those_behind(self):
         """順番を待たずに抜けた番号を、列が飛ばせているか。"""
         queue = server.InferenceQueue(limit=1, max_wait=0.3, max_depth=50)
         gate = threading.Event()
-        holder = threading.Thread(target=queue.run, args=(lambda: gate.wait(5.0),))
+        holder = threading.Thread(target=queue.run, args=(lambda slot: gate.wait(5.0),))
         holder.start()
         time.sleep(0.1)
 
@@ -942,7 +942,48 @@ class InferenceQueueTests(unittest.TestCase):
         self.assertEqual(len(gave_up), 3)
         gate.set()
         holder.join(5.0)
-        self.assertEqual(queue.run(lambda: "ok"), "ok")
+        self.assertEqual(queue.run(lambda slot: "ok"), "ok")
+
+    def test_two_gpus_are_both_used(self):
+        """2枚差しのとき、同時に走る推論が片方に寄らないこと。
+
+        巡回だけだと、遅い推論があったときに同じ口へ2件行くことがある。
+        列が配る枠の番号で口を決めれば、必ず散る。
+        """
+        adapter = server.OllamaAdapter(
+            model="m",
+            endpoint="http://gpu0:11434/api/chat, http://gpu1:11435/api/chat",
+        )
+        self.assertEqual(len(adapter.endpoints), 2)
+        self.assertEqual(adapter.with_slot(0).endpoint, "http://gpu0:11434/api/chat")
+        self.assertEqual(adapter.with_slot(1).endpoint, "http://gpu1:11435/api/chat")
+        self.assertEqual(adapter.with_slot(2).endpoint, "http://gpu0:11434/api/chat")
+        # 元のアダプタは書き換えない（使い回すため）
+        self.assertEqual(adapter.endpoint, "http://gpu0:11434/api/chat")
+
+    def test_one_endpoint_stays_unchanged(self):
+        adapter = server.OllamaAdapter(model="m", endpoint="http://one:11434/api/chat")
+        self.assertIs(adapter.with_slot(3), adapter)
+
+    def test_the_queue_hands_out_distinct_slots(self):
+        queue = server.InferenceQueue(limit=2, max_wait=5.0, max_depth=50)
+        seen = []
+        gate = threading.Event()
+
+        def hold(slot):
+            seen.append(slot)
+            gate.wait(5.0)
+
+        threads = [threading.Thread(target=queue.run, args=(hold,)) for _ in range(2)]
+        for t in threads:
+            t.start()
+        time.sleep(0.3)
+        self.assertEqual(sorted(seen), [0, 1])
+        gate.set()
+        for t in threads:
+            t.join(5.0)
+        # 返した枠は次の人が使える
+        self.assertEqual(sorted(queue._free_slots), [0, 1])
 
     def test_adapter_goes_through_the_queue(self):
         queue = server.InferenceQueue(limit=1, max_wait=5.0, max_depth=50)
