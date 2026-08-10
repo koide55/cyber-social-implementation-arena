@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import heapq
 import hmac
 import json
 import mimetypes
@@ -635,6 +636,11 @@ class QueueFullError(RuntimeError):
     """
 
 
+# 優先度。小さいほど先に通る。
+INTERACTIVE = 0   # 学生が画面の前で待っている（質問づくり・採点）
+BACKGROUND = 10   # 教員があとで読むもの（所見づくり）
+
+
 class InferenceQueue:
     """推論の順番待ち。締切前に集中したときに、順番を守って捌く。
 
@@ -676,8 +682,8 @@ class InferenceQueue:
         )
         self._cond = threading.Condition()
         self._next_ticket = 0
-        self._serving = 0
-        self._abandoned: set[int] = set()
+        # 待っている人の (優先度, 整理番号)。優先度が同じなら先に来た人が先。
+        self._waiters: list[tuple[int, int]] = []
         # 空いている枠の番号。枠は推論の口（GPU）に対応させる。
         # 番号を配ることで、2枚差しのときに片方だけが使われるのを防ぐ。
         self._free_slots = list(range(self.limit))
@@ -688,13 +694,13 @@ class InferenceQueue:
         self._wait_total = 0.0
         self._wait_max = 0.0
 
-    def _skip_abandoned(self) -> None:
-        while self._serving in self._abandoned:
-            self._abandoned.discard(self._serving)
-            self._serving += 1
+    def acquire(self, priority: int = INTERACTIVE) -> int:
+        """自分の順番が来るまで待つ。使ってよい枠の番号を返す。
 
-    def acquire(self) -> int:
-        """自分の順番が来るまで待つ。使ってよい枠の番号を返す。"""
+        priority が小さいほど先に通る。学生を待たせている推論（質問づくり・
+        採点）を BACKGROUND の所見づくりより先に通すために使う。
+        同じ優先度のあいだでは、先に来た人が先に通る。
+        """
         with self._cond:
             if self._waiting >= self.max_depth:
                 self._rejected += 1
@@ -704,15 +710,16 @@ class InferenceQueue:
                 )
             ticket = self._next_ticket
             self._next_ticket += 1
+            key = (priority, ticket)
+            heapq.heappush(self._waiters, key)
             self._waiting += 1
             started = time.monotonic()
             deadline = started + self.max_wait
             while True:
-                self._skip_abandoned()
-                if self._serving == ticket and self._free_slots:
+                if self._waiters[0] == key and self._free_slots:
                     waited = time.monotonic() - started
+                    heapq.heappop(self._waiters)
                     slot = self._free_slots.pop(0)
-                    self._serving += 1
                     self._waiting -= 1
                     self._running += 1
                     self._admitted += 1
@@ -722,9 +729,9 @@ class InferenceQueue:
                     return slot
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    self._waiters.remove(key)
+                    heapq.heapify(self._waiters)
                     self._waiting -= 1
-                    self._abandoned.add(ticket)
-                    self._skip_abandoned()
                     self._rejected += 1
                     self._cond.notify_all()
                     raise QueueFullError(
@@ -739,8 +746,8 @@ class InferenceQueue:
             self._free_slots.append(slot)
             self._cond.notify_all()
 
-    def run(self, work: Callable[[int], Any]) -> Any:
-        slot = self.acquire()
+    def run(self, work: Callable[[int], Any], priority: int = INTERACTIVE) -> Any:
+        slot = self.acquire(priority)
         try:
             return work(slot)
         finally:
@@ -853,6 +860,21 @@ class ChatAdapter:
         )
 
 
+# 生成量の上限。詰まりを止めるための背板であって、切り詰めるためではない。
+# 実測（gemma4 / 全10問）の応答は最大でこれだけだった。
+#   connection_test 2字 / observe_session 225字 / reporter_question 344字
+#   score_session 1424字
+# その2倍以上を取る。足りないと JSON が途中で切れ、当てにならない
+# 代替値の採点に落ちるので、詰めすぎてはいけない。
+NUM_PREDICT = {
+    "connection_test": 32,
+    "reporter_question": 1000,
+    "observe_session": 800,
+    "score_session": 3000,
+}
+DEFAULT_NUM_PREDICT = 3000
+
+
 class OllamaAdapter(ChatAdapter):
     provider = "ollama"
 
@@ -904,7 +926,12 @@ class OllamaAdapter(ChatAdapter):
             "model": self.model,
             "messages": messages,
             "stream": False,
-            "options": {"temperature": temperature},
+            "options": {
+                "temperature": temperature,
+                # 上限を置かないと、配列に要素を足し続けて止まらないことがある。
+                # 実機で採点が300秒の制限時間に達し、代替値に落ちた。
+                "num_predict": NUM_PREDICT.get(purpose, DEFAULT_NUM_PREDICT),
+            },
         }
         if json_schema is not None:
             payload["format"] = json_schema
@@ -1065,9 +1092,15 @@ class QueuedAdapter(ChatAdapter):
     質問づくり・採点・所見づくりのすべてが同じ列に並ぶ。
     """
 
-    def __init__(self, inner: ChatAdapter, queue: InferenceQueue | None = None) -> None:
+    def __init__(
+        self,
+        inner: ChatAdapter,
+        queue: InferenceQueue | None = None,
+        priority: int = INTERACTIVE,
+    ) -> None:
         self.inner = inner
         self.queue = queue or inference_queue()
+        self.priority = priority
         self.provider = getattr(inner, "provider", "base")
         self.model = getattr(inner, "model", "")
 
@@ -1077,13 +1110,14 @@ class QueuedAdapter(ChatAdapter):
             target = bind(slot) if bind else self.inner
             return target.chat(messages, **kwargs)
 
-        return self.queue.run(call)
+        return self.queue.run(call, self.priority)
 
 
-def queued(adapter: ChatAdapter) -> ChatAdapter:
+def queued(adapter: ChatAdapter, priority: int = INTERACTIVE) -> ChatAdapter:
     if isinstance(adapter, QueuedAdapter):
+        adapter.priority = priority
         return adapter
-    return QueuedAdapter(adapter)
+    return QueuedAdapter(adapter, priority=priority)
 
 
 def adapter_from_settings(
@@ -1091,6 +1125,7 @@ def adapter_from_settings(
     *,
     provider: str | None = None,
     model: str | None = None,
+    priority: int = INTERACTIVE,
 ) -> ChatAdapter:
     selected_provider = provider or get_setting(conn, "llm_provider", default_provider_name())
     if selected_provider not in PROVIDERS:
@@ -1100,11 +1135,11 @@ def adapter_from_settings(
             conn, "openai_model", os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
         )
         api_key = os.environ.get("OPENAI_API_KEY") or get_setting(conn, "openai_api_key", "")
-        return queued(OpenAIAdapter(model=selected_model, api_key=api_key))
+        return queued(OpenAIAdapter(model=selected_model, api_key=api_key), priority)
     selected_model = model or get_setting(
         conn, "ollama_model", os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
     )
-    return queued(OllamaAdapter(model=selected_model))
+    return queued(OllamaAdapter(model=selected_model), priority)
 
 
 def adapter_from_request(
@@ -1621,12 +1656,20 @@ def score_json_schema() -> dict[str, Any]:
                     "trustworthy_attitude",
                 ],
             },
-            "strengths": {"type": "array", "items": {"type": "string"}},
-            "weaknesses": {"type": "array", "items": {"type": "string"}},
-            "best_phrases": {"type": "array", "items": {"type": "string"}},
+            # maxItems を置かないと、配列は常に「もう1要素」を足せるので、
+            # スキーマに合致したまま生成が止まらない。normalize_score が
+            # 6件で切っているので、6 がそのまま上限になる。
+            "strengths": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
+            "weaknesses": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
+            "best_phrases": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 6,
+            },
             "improvement_suggestions": {
                 "type": "array",
                 "items": {"type": "string"},
+                "maxItems": 6,
             },
             "overall_comment": {"type": "string"},
         },
@@ -2255,6 +2298,10 @@ def run_observation_job(
                 conn,
                 provider=session.get("model_provider", default_provider_name()),
                 model=session.get("model_name"),
+                # 学生が画面の前で待っている推論を先に通す。
+                # 同じ列に並べていたので、締切前に所見づくりが
+                # 学生の質問づくりを押しのけていた（実測で待ち時間が倍増）。
+                priority=BACKGROUND,
             )
             generate_observations(
                 conn, session_id, scenario, get_turns(conn, session_id), use

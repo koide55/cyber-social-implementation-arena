@@ -861,6 +861,51 @@ class ErrorDetailTests(unittest.TestCase):
         )
 
 
+class GenerationLimitTests(unittest.TestCase):
+    """生成量に上限を置く。置かないと止まらないことがある。"""
+
+    def test_every_purpose_has_a_cap(self):
+        for purpose in ("connection_test", "reporter_question",
+                        "observe_session", "score_session"):
+            self.assertIn(purpose, server.NUM_PREDICT)
+        # 知らない purpose でも既定値が効く
+        self.assertEqual(
+            server.NUM_PREDICT.get("unknown", server.DEFAULT_NUM_PREDICT),
+            server.DEFAULT_NUM_PREDICT,
+        )
+
+    def test_the_cap_leaves_room_for_a_real_answer(self):
+        """実測の応答は採点で最大1424字。詰めすぎると JSON が切れて
+        代替値に落ちるので、余裕を残す。"""
+        self.assertGreaterEqual(server.NUM_PREDICT["score_session"], 2000)
+        self.assertGreaterEqual(server.NUM_PREDICT["observe_session"], 400)
+
+    def test_the_score_arrays_cannot_grow_forever(self):
+        """maxItems を置かないと、配列は常にもう1要素を足せる。
+
+        スキーマに合致したまま生成が止まらず、実機で採点が
+        300秒の制限時間に達して代替値に落ちた。
+        """
+        schema = server.score_json_schema()
+        for key in ("strengths", "weaknesses", "best_phrases",
+                    "improvement_suggestions"):
+            self.assertIn("maxItems", schema["properties"][key], key)
+
+    def test_the_cap_reaches_the_request(self):
+        adapter = server.OllamaAdapter(model="m", endpoint="http://x/api/chat")
+        with patch.object(server, "urlopen") as opened:
+            opened.side_effect = RuntimeError("no network")
+            with self.assertRaises(RuntimeError):
+                adapter.chat(
+                    [{"role": "user", "content": "x"}],
+                    purpose="score_session", session_id=None, conn=None,
+                )
+            body = json.loads(opened.call_args[0][0].data)
+        self.assertEqual(
+            body["options"]["num_predict"], server.NUM_PREDICT["score_session"]
+        )
+
+
 class StudentFacingScoreTests(unittest.TestCase):
     """講義の理解度確認では、学生に点数を見せない。"""
 
@@ -998,6 +1043,77 @@ class InferenceQueueTests(unittest.TestCase):
         for t in threads:
             t.join(5.0)
         self.assertEqual(order, list(range(6)))
+
+    def test_a_waiting_student_goes_ahead_of_background_work(self):
+        """所見づくりより、画面の前で待っている学生を先に通す。
+
+        同じ列に並べていたため、締切前に所見づくりが学生の質問づくりを
+        押しのけていた。12人での実測で待ち時間が倍になった。
+        """
+        queue = server.InferenceQueue(limit=1, max_wait=10.0, max_depth=50)
+        order = []
+        gate = threading.Event()
+
+        holder = threading.Thread(
+            target=queue.run, args=(lambda slot: gate.wait(5.0),)
+        )
+        holder.start()
+        time.sleep(0.2)
+
+        # 先に所見づくりを3件並べる
+        background = [
+            threading.Thread(
+                target=queue.run,
+                args=(lambda slot, n=n: order.append(f"所見{n}"), server.BACKGROUND),
+            )
+            for n in range(3)
+        ]
+        for thread in background:
+            thread.start()
+            time.sleep(0.05)
+
+        # あとから学生が来る
+        student = threading.Thread(
+            target=queue.run,
+            args=(lambda slot: order.append("学生"), server.INTERACTIVE),
+        )
+        student.start()
+        time.sleep(0.2)
+
+        gate.set()
+        holder.join(5.0)
+        student.join(5.0)
+        for thread in background:
+            thread.join(5.0)
+
+        # あとから来ても学生が先
+        self.assertEqual(order[0], "学生")
+        self.assertEqual(sorted(order[1:]), ["所見0", "所見1", "所見2"])
+
+    def test_background_work_keeps_its_own_order(self):
+        """優先度が同じなら、先に来たものが先に通る。"""
+        queue = server.InferenceQueue(limit=1, max_wait=10.0, max_depth=50)
+        order = []
+        gate = threading.Event()
+        holder = threading.Thread(
+            target=queue.run, args=(lambda slot: gate.wait(5.0),)
+        )
+        holder.start()
+        time.sleep(0.2)
+        threads = []
+        for n in range(4):
+            thread = threading.Thread(
+                target=queue.run,
+                args=(lambda slot, n=n: order.append(n), server.BACKGROUND),
+            )
+            thread.start()
+            time.sleep(0.08)
+            threads.append(thread)
+        gate.set()
+        holder.join(5.0)
+        for thread in threads:
+            thread.join(5.0)
+        self.assertEqual(order, [0, 1, 2, 3])
 
     def test_too_deep_a_queue_is_refused_immediately(self):
         """待たせても間に合わないなら、その場で断る。"""
