@@ -241,6 +241,10 @@ def init_db(db_path: Path | None = None) -> None:
             """
         )
         ensure_column(conn, "sessions", "model_provider", "TEXT NOT NULL DEFAULT 'ollama'")
+        # 講義の理解度確認で、誰の回答かを記録するために使う。
+        # 既存のシナリオでは空のままでよい。
+        ensure_column(conn, "sessions", "student_id", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(conn, "sessions", "student_name", "TEXT NOT NULL DEFAULT ''")
         ensure_column(conn, "llm_calls", "provider", "TEXT NOT NULL DEFAULT 'ollama'")
 
 
@@ -388,6 +392,7 @@ def list_scenarios(db_path: Path | None = None) -> list[dict[str, Any]]:
                     "request_email": scenario.get("request_email"),
                     "player_instructions": scenario.get("player_instructions", ""),
                     "guardrail_warning": scenario.get("guardrails", {}).get("warning", ""),
+                    "requires_student": bool(scenario.get("requires_student")),
                     "question_plan": scenario["question_plan"],
                     "rubric": scenario["rubric"],
                     "must_cover": scenario.get("must_cover", []),
@@ -1069,6 +1074,7 @@ def public_session_payload(
             "request_email": scenario.get("request_email"),
             "player_instructions": scenario.get("player_instructions", ""),
             "guardrail_warning": scenario.get("guardrails", {}).get("warning", ""),
+            "requires_student": bool(scenario.get("requires_student")),
             "question_plan": scenario["question_plan"],
             "rubric": scenario["rubric"],
             "must_cover": scenario.get("must_cover", []),
@@ -1087,6 +1093,34 @@ def public_session_payload(
     return payload
 
 
+class ValidationError(ValueError):
+    """利用者の入力の不備。存在しない資源（404）とは区別して 400 で返す。"""
+
+
+def normalize_student(
+    scenario: dict[str, Any], student_id: str | None, student_name: str | None
+) -> tuple[str, str]:
+    """学生の同定情報を整える。
+
+    シナリオが requires_student を立てている場合だけ必須にする。
+    既存のシナリオは今までどおり匿名で使える。
+
+    なお、ここで行うのは同定であって本人確認ではない。
+    なりすましを防ぐには大学の認証基盤（学認など）に載せる必要がある。
+    """
+    sid = (student_id or "").strip()
+    name = (student_name or "").strip()
+    if not scenario.get("requires_student"):
+        return sid, name
+    if not sid:
+        raise ValidationError("学籍番号を入力してください")
+    if not name:
+        raise ValidationError("氏名を入力してください")
+    if len(sid) > 32 or len(name) > 64:
+        raise ValidationError("学籍番号または氏名が長すぎます")
+    return sid, name
+
+
 def start_session(
     scenario_id: str | None = None,
     difficulty: str = "normal",
@@ -1094,6 +1128,8 @@ def start_session(
     provider: str | None = None,
     model: str | None = None,
     *,
+    student_id: str | None = None,
+    student_name: str | None = None,
     db_path: Path | None = None,
     adapter: ChatAdapter | None = None,
 ) -> dict[str, Any]:
@@ -1104,12 +1140,14 @@ def start_session(
         adapter_provider = getattr(adapter, "provider", provider or default_provider_name())
         scenario_id = scenario_id or resolve_default_scenario_id(conn)
         scenario = get_scenario(conn, scenario_id)
+        sid, sname = normalize_student(scenario, student_id, student_name)
         conn.execute(
             """
             INSERT INTO sessions (
                 id, scenario_id, mode, difficulty, status,
-                current_question_index, started_at, model_provider, model_name
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                current_question_index, started_at, model_provider, model_name,
+                student_id, student_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 session_id,
@@ -1121,6 +1159,8 @@ def start_session(
                 utc_now(),
                 adapter_provider,
                 adapter.model,
+                sid,
+                sname,
             ),
         )
         conn.commit()
@@ -1610,6 +1650,8 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 self.serve_static(path)
             else:
                 self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
+        except ValidationError as exc:
+            self.send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
         except ValueError as exc:
             self.send_error_json(HTTPStatus.NOT_FOUND, str(exc))
         except Exception as exc:
@@ -1637,6 +1679,8 @@ class ArenaHandler(BaseHTTPRequestHandler):
                     body.get("mode", "practice"),
                     body.get("provider"),
                     body.get("model"),
+                    student_id=body.get("student_id"),
+                    student_name=body.get("student_name"),
                     db_path=self.database_path,
                     adapter=self.adapter or session_adapter,
                 )
@@ -1671,6 +1715,8 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
         except json.JSONDecodeError:
             self.send_error_json(HTTPStatus.BAD_REQUEST, "invalid json")
+        except ValidationError as exc:
+            self.send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
         except ValueError as exc:
             self.send_error_json(HTTPStatus.NOT_FOUND, str(exc))
         except Exception as exc:

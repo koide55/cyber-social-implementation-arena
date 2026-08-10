@@ -8,3 +8,7 @@ __pycache__/
 .ruff_cache/
 venv/
 .venv/
+
+# 講義の理解度確認シナリオは別リポジトリ（CompOutline）で管理し、
+# assessment/tools/install.sh で配置する。ここでは版を持たない。
+webarena/data/scenarios/lec*_*.json

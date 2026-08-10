@@ -577,3 +577,15 @@ button:hover,
     width: 100%;
   }
 }
+
+/* 受講者の入力欄。講義の理解度確認シナリオでのみ表示する */
+#studentFields[hidden] {
+  display: none;
+}
+
+.student-note {
+  margin: 0 0 0.6rem;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: #b45309;
+}

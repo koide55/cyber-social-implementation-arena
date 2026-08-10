@@ -24,6 +24,9 @@ const els = {
   testConnectionButton: document.querySelector("#testConnectionButton"),
   settingsStatus: document.querySelector("#settingsStatus"),
   startButton: document.querySelector("#startButton"),
+  studentFields: document.querySelector("#studentFields"),
+  studentIdInput: document.querySelector("#studentIdInput"),
+  studentNameInput: document.querySelector("#studentNameInput"),
   scenarioMeta: document.querySelector("#scenarioMeta"),
   sessionTitle: document.querySelector("#sessionTitle"),
   sessionStatus: document.querySelector("#sessionStatus"),
@@ -453,6 +456,9 @@ function scenarioOption(scenario) {
 
 function renderSelectedScenario(scenario) {
   if (!scenario) return;
+  // 受講者の入力欄は、シナリオが要求するときだけ出す。
+  // 既存のシナリオは今までどおり匿名で使える。
+  els.studentFields.hidden = !scenario.requires_student;
   renderScenarioMeta(scenario);
   renderRubric(scenario);
   renderProgress({
@@ -500,6 +506,8 @@ async function startSession() {
         difficulty: els.difficultySelect.value,
         provider: els.providerSelect.value,
         model: activeModelValue(),
+        student_id: els.studentIdInput.value,
+        student_name: els.studentNameInput.value,
       }),
     });
     applyPayload(payload);

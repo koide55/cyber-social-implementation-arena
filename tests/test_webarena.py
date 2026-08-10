@@ -532,3 +532,56 @@ class ArenaTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StudentIdentificationTests(unittest.TestCase):
+    """講義の理解度確認で、誰の回答かを記録できること。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "arena.sqlite3"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _scenario_id(self):
+        return "practice_ai_interview_minimal"
+
+    def test_existing_scenarios_stay_anonymous(self):
+        """requires_student を立てていないシナリオは、今までどおり匿名で開始できる。"""
+        payload = server.start_session(
+            self._scenario_id(), db_path=self.db, adapter=FakeAdapter()
+        )
+        self.assertEqual(payload["session"]["student_id"], "")
+        self.assertEqual(payload["session"]["student_name"], "")
+        self.assertFalse(payload["scenario"]["requires_student"])
+
+    def test_student_is_recorded_when_given(self):
+        payload = server.start_session(
+            self._scenario_id(),
+            student_id=" 2S1234 ",
+            student_name=" 九大 太郎 ",
+            db_path=self.db,
+            adapter=FakeAdapter(),
+        )
+        self.assertEqual(payload["session"]["student_id"], "2S1234")
+        self.assertEqual(payload["session"]["student_name"], "九大 太郎")
+
+    def test_required_scenario_rejects_missing_student(self):
+        """requires_student を立てたシナリオは、学籍番号と氏名がないと開始できない。"""
+        scenario = {"requires_student": True}
+        with self.assertRaises(server.ValidationError):
+            server.normalize_student(scenario, "", "九大 太郎")
+        with self.assertRaises(server.ValidationError):
+            server.normalize_student(scenario, "2S1234", "   ")
+        with self.assertRaises(server.ValidationError):
+            server.normalize_student(scenario, "x" * 33, "九大 太郎")
+
+    def test_required_scenario_accepts_and_trims(self):
+        scenario = {"requires_student": True}
+        self.assertEqual(
+            server.normalize_student(scenario, " 2S1234 ", " 九大 太郎 "),
+            ("2S1234", "九大 太郎"),
+        )
+
+    def test_validation_error_is_distinct_from_not_found(self):
+        """入力の不備は 400、存在しない資源は 404 に分けられること。"""
+        self.assertTrue(issubclass(server.ValidationError, ValueError))
