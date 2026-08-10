@@ -950,10 +950,16 @@ class OllamaAdapter(ChatAdapter):
             "model": self.model,
             "messages": messages,
             "stream": False,
+            # 思考を止める。指定しないと gemma4 は思考に1233字を使ってから
+            # 本文108字を書く（実測）。生成の上限に達すると本文が空になり、
+            # 「Ollama returned an empty message」で所見が黙って落ちる。
+            # 上限を入れる前は、思考が伸びて採点が300秒の制限時間に達していた。
+            # つまりこれが元の詰まりの本体で、num_predict は背板にすぎない。
+            "think": False,
             "options": {
                 "temperature": temperature,
-                # 上限を置かないと、配列に要素を足し続けて止まらないことがある。
-                # 実機で採点が300秒の制限時間に達し、代替値に落ちた。
+                # 上限は暴走を止める背板。詰めすぎると JSON が途中で切れ、
+                # 当てにならない代替値の採点に落ちる。
                 "num_predict": NUM_PREDICT.get(purpose, DEFAULT_NUM_PREDICT),
             },
         }
@@ -2067,6 +2073,7 @@ def session_flags(
     guardrail_hits: int,
     unverified_quotes: int = 0,
     fallback_scored: bool = False,
+    missing_observations: int = 0,
 ) -> list[str]:
     """教員が必ず目を通すべきものを浮かせる。
 
@@ -2102,6 +2109,11 @@ def session_flags(
         # LLM に届かなかったときの代替値。字数などから機械的に出した数字で、
         # 内容を読んだものではない。黙って混ぜると教員の判断を誤らせる。
         flags.append("採点が代替値（LLM に届いていない）")
+    if missing_observations:
+        # 所見づくりに失敗した観点は黙って飛ばしていた。観点が8つ揃って
+        # いないことに教員が気づけないと、見落としたのか作れなかったのか
+        # 区別できない。
+        flags.append(f"所見が作れていない観点 {missing_observations}件")
     return flags
 
 
@@ -2172,6 +2184,10 @@ def teacher_sessions(
                         scenario, session, answers, grades, elapsed,
                         guardrail_hits, unverified,
                         fallback_scored=scored_by_fallback(score),
+                        missing_observations=(
+                            len(scenario["rubric"]["items"]) - len(observations)
+                            if observations else 0
+                        ),
                     ),
                 }
             )

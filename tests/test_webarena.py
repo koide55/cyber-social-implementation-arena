@@ -819,6 +819,19 @@ class ObservationTests(unittest.TestCase):
         self.assertFalse(server.scored_by_fallback({"scoring_source": "ollama"}))
         self.assertFalse(server.scored_by_fallback(None))
 
+    def test_missing_observations_raise_a_flag(self):
+        """作れなかった観点を黙って飛ばさない。
+
+        実機で observe_session が空応答を返し、その観点だけが抜けていた。
+        8つ揃っていないことに気づけないと、教員は見落としたのか
+        作れなかったのか区別できない。
+        """
+        flags = server.session_flags(
+            {"must_cover": []}, {"status": server.RESULT},
+            ["x" * 400], {"a": "B"}, 900.0, 0, missing_observations=3
+        )
+        self.assertIn("所見が作れていない観点 3件", flags)
+
     def test_unverified_quotes_raise_a_flag(self):
         flags = server.session_flags(
             {"must_cover": []}, {"status": server.RESULT},
@@ -976,6 +989,23 @@ class GenerationLimitTests(unittest.TestCase):
         for key in ("strengths", "weaknesses", "best_phrases",
                     "improvement_suggestions"):
             self.assertIn("maxItems", schema["properties"][key], key)
+
+    def test_thinking_is_turned_off(self):
+        """思考を止めないと本文が空になる。
+
+        実測では gemma4 が思考に1233字を使ってから本文108字を書いた。
+        num_predict に達すると本文が空で返り、所見が黙って落ちる。
+        """
+        adapter = server.OllamaAdapter(model="m", endpoint="http://x/api/chat")
+        with patch.object(server, "urlopen") as opened:
+            opened.side_effect = RuntimeError("no network")
+            with self.assertRaises(RuntimeError):
+                adapter.chat(
+                    [{"role": "user", "content": "x"}],
+                    purpose="observe_session", session_id=None, conn=None,
+                )
+            body = json.loads(opened.call_args[0][0].data)
+        self.assertIs(body["think"], False)
 
     def test_the_cap_reaches_the_request(self):
         adapter = server.OllamaAdapter(model="m", endpoint="http://x/api/chat")
