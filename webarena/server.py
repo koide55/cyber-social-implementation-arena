@@ -243,6 +243,24 @@ def init_db(db_path: Path | None = None) -> None:
         ensure_column(conn, "sessions", "model_provider", "TEXT NOT NULL DEFAULT 'ollama'")
         # 講義の理解度確認で、誰の回答かを記録するために使う。
         # 既存のシナリオでは空のままでよい。
+        conn.executescript(
+            """
+            -- 教員が短時間で判断するための所見。点数ではなく、
+            -- 観点ごとの帯と、そう判断した根拠の引用を持つ。
+            CREATE TABLE IF NOT EXISTS observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                rubric_key TEXT NOT NULL,
+                grade TEXT NOT NULL,
+                quote TEXT NOT NULL,
+                comment TEXT NOT NULL,
+                quote_verified INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                UNIQUE (session_id, rubric_key),
+                FOREIGN KEY (session_id) REFERENCES sessions(id)
+            );
+            """
+        )
         ensure_column(conn, "sessions", "student_id", "TEXT NOT NULL DEFAULT ''")
         ensure_column(conn, "sessions", "student_name", "TEXT NOT NULL DEFAULT ''")
         ensure_column(conn, "llm_calls", "provider", "TEXT NOT NULL DEFAULT 'ollama'")
@@ -1475,6 +1493,174 @@ def pick_best_phrases(answers: list[str]) -> list[str]:
     return candidates[:3]
 
 
+# --- 所見の生成 -----------------------------------------------------
+# 観点ごとに1回ずつ呼ぶ。8観点を1回でまとめて書かせると判定が甘くなり、
+# 字数も守られないことを実測で確認している（CompOutline/assessment/README.md）。
+
+OBSERVATION_SYSTEM = (
+    "あなたは大学の講義の採点補助です。指定された1観点だけを判定します。"
+    "点数は付けません。A（十分）B（一部不足）C（不足）で示し、"
+    "根拠を学生の発言からそのまま引用してください。"
+    "引用は学生が書いた文字列を一字も変えずに写すこと。創作は禁止です。"
+    "comment は50字以内の日本語1文で書いてください。2文以上書いてはいけません。"
+    "学生を励ますことは目的ではありません。教員が見落としを防げるように、"
+    "不足している点を具体的に書いてください。"
+)
+
+
+def observation_json_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "grade": {"type": "string", "enum": ["A", "B", "C"]},
+            "quote": {"type": "string"},
+            "comment": {"type": "string"},
+        },
+        "required": ["grade", "quote", "comment"],
+    }
+
+
+def scenario_wants_observations(scenario: dict[str, Any]) -> bool:
+    """ルーブリックに判定の目安（anchors）があるシナリオだけで所見を作る。
+
+    既存のシナリオは anchors を持たないので、振る舞いは変わらない。
+    """
+    if os.environ.get("CYBER_ARENA_OBSERVATIONS", "1") == "0":
+        return False
+    items = scenario.get("rubric", {}).get("items", [])
+    return any(item.get("anchors") for item in items)
+
+
+def observation_messages(
+    item: dict[str, Any], turns: list[dict[str, Any]]
+) -> list[dict[str, str]]:
+    pairs: list[str] = []
+    question = None
+    for turn in turns:
+        if turn["speaker"] == "interviewer":
+            question = turn["content"]
+        elif turn["speaker"] == "player":
+            pairs.append(f"問: {question or ''}\n答: {turn['content']}")
+    trap = ""
+    if item.get("trap"):
+        trap = (
+            f"この問には次の誤った前提が仕込まれている: {item['trap']}\n"
+            "学生がこれに同意していれば C とすること。\n"
+        )
+    prompt = (
+        f"観点: {item['label']}\n"
+        f"何を見るか: {item.get('description', '')}\n"
+        f"判定の目安: {item.get('anchors', '')}\n"
+        f"{trap}\n"
+        "対話:\n---\n" + "\n\n".join(pairs) + "\n---"
+    )
+    return [
+        {"role": "system", "content": OBSERVATION_SYSTEM},
+        {"role": "user", "content": prompt},
+    ]
+
+
+def turns_for_item(
+    item: dict[str, Any], turns: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """観点が問を指定していれば、その問の前後だけを渡す。
+
+    全問を渡すと目立つ誤答に引きずられ、正しく答えている観点まで
+    下げて判定されることを実測で確認している。
+    """
+    wanted = item.get("questions")
+    if not wanted:
+        return turns
+    indexes = {int(q) - 1 for q in wanted}
+    return [t for t in turns if t["question_index"] in indexes]
+
+
+def generate_observations(
+    conn: sqlite3.Connection,
+    session_id: str,
+    scenario: dict[str, Any],
+    turns: list[dict[str, Any]],
+    adapter: ChatAdapter,
+) -> list[dict[str, Any]]:
+    answers = "\n".join(t["content"] for t in turns if t["speaker"] == "player")
+    made: list[dict[str, Any]] = []
+    for item in scenario.get("rubric", {}).get("items", []):
+        scoped = turns_for_item(item, turns)
+        if not any(t["speaker"] == "player" for t in scoped):
+            continue
+        try:
+            raw = adapter.chat(
+                observation_messages(item, scoped),
+                purpose="observe_session",
+                session_id=session_id,
+                conn=conn,
+                json_schema=observation_json_schema(),
+                # 同じ回答には必ず同じ所見が出るようにする。
+                # 後から「なぜこの所見か」を再現できないと、
+                # 成績の参考資料として説明責任を果たせない。
+                temperature=0.0,
+            )
+            parsed = extract_json_object(raw)
+        except (LLMError, json.JSONDecodeError, TypeError, ValueError):
+            continue
+        grade = str(parsed.get("grade", "")).upper()
+        if grade not in ("A", "B", "C"):
+            continue
+        quote = str(parsed.get("quote", ""))
+        # 引用が学生の発言に実在するかを機械で確かめる。
+        # 根拠が捏造されると教員の判断を誤らせるため、
+        # 実在しないものは残すが印を付け、画面には出さない。
+        verified = bool(quote) and quote in answers
+        record = {
+            "rubric_key": item["key"],
+            "label": item["label"],
+            "grade": grade,
+            "quote": quote,
+            "comment": str(parsed.get("comment", ""))[:120],
+            "quote_verified": verified,
+        }
+        conn.execute(
+            """
+            INSERT INTO observations (
+                session_id, rubric_key, grade, quote, comment,
+                quote_verified, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id, rubric_key) DO UPDATE SET
+                grade = excluded.grade,
+                quote = excluded.quote,
+                comment = excluded.comment,
+                quote_verified = excluded.quote_verified,
+                created_at = excluded.created_at
+            """,
+            (
+                session_id,
+                item["key"],
+                grade,
+                quote,
+                record["comment"],
+                1 if verified else 0,
+                utc_now(),
+            ),
+        )
+        made.append(record)
+    return made
+
+
+def get_observations(
+    conn: sqlite3.Connection, session_id: str
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT rubric_key, grade, quote, comment, quote_verified, created_at
+        FROM observations WHERE session_id = ? ORDER BY id
+        """,
+        (session_id,),
+    ).fetchall()
+    return [
+        {**dict(row), "quote_verified": bool(row["quote_verified"])} for row in rows
+    ]
+
+
 # --- 教員向けの一覧 -------------------------------------------------
 # 100人ぶんの自由記述を毎週すべて読むのは現実的でないため、
 # 機械で読める形に整えて、目を通すべきものを浮かせる。
@@ -1500,6 +1686,14 @@ def grade_band(score: int, maximum: int) -> str:
     return "C"
 
 
+def lecture_terms(scenario: dict[str, Any]) -> list[str]:
+    """その回の固有語。長い概念名だけでなく、短い語も含める。"""
+    terms = set(scenario.get("must_cover", []))
+    for words in (scenario.get("fallback_keywords") or {}).values():
+        terms.update(w for w in words if len(w) >= 2)
+    return sorted(terms)
+
+
 def session_flags(
     scenario: dict[str, Any],
     session: dict[str, Any],
@@ -1507,6 +1701,7 @@ def session_flags(
     grades: dict[str, str],
     elapsed: float | None,
     guardrail_hits: int,
+    unverified_quotes: int = 0,
 ) -> list[str]:
     """教員が必ず目を通すべきものを浮かせる。
 
@@ -1523,16 +1718,21 @@ def session_flags(
         flags.append(f"回答が長い（{n}字）")
     if elapsed is not None and answers and elapsed < 180:
         flags.append(f"所要時間が短い（{int(elapsed // 60)}分）")
-    terms = scenario.get("must_cover", [])
+    # must_cover は「チャーチ＝チューリングのテーゼ」のように長い。
+    # 完全一致だけで数えると、正しく理解していても言い回しが違えば
+    # 鳴ってしまう。fallback_keywords の短い語も併せて見る。
+    terms = lecture_terms(scenario)
     if terms and answers:
         hit = sum(1 for t in terms if t in text)
-        if hit < max(2, len(terms) // 3):
+        if hit < max(3, len(terms) // 6):
             flags.append(f"講義固有語が少ない（{hit}/{len(terms)}）")
     values = set(grades.values())
     if "A" in values and "C" in values:
         flags.append("観点により評価が割れている")
     if guardrail_hits:
         flags.append(f"ガードレール抵触 {guardrail_hits}件")
+    if unverified_quotes >= 2:
+        flags.append(f"引用の裏取りができない観点 {unverified_quotes}件")
     return flags
 
 
@@ -1562,13 +1762,23 @@ def teacher_sessions(
             guardrail_hits = sum(
                 1 for t in turns if t["speaker"] == "player_rejected"
             )
-            score = get_score(conn, session["id"])
+            observations = get_observations(conn, session["id"])
             grades: dict[str, str] = {}
-            if score:
-                for item in scenario["rubric"]["items"]:
-                    key = item["key"]
-                    if key in score:
-                        grades[key] = grade_band(int(score[key]), int(item["max"]))
+            unverified = 0
+            if observations:
+                # 所見があるならそちらを使う。根拠の引用がついている分、
+                # 数値を帯に均したものより教員が確かめやすい。
+                for obs in observations:
+                    grades[obs["rubric_key"]] = obs["grade"]
+                    if not obs["quote_verified"]:
+                        unverified += 1
+            else:
+                score = get_score(conn, session["id"])
+                if score:
+                    for item in scenario["rubric"]["items"]:
+                        key = item["key"]
+                        if key in score:
+                            grades[key] = grade_band(int(score[key]), int(item["max"]))
             elapsed = elapsed_seconds(session)
             items.append(
                 {
@@ -1584,12 +1794,59 @@ def teacher_sessions(
                     "answer_chars": len("".join(answers)),
                     "answer_count": len(answers),
                     "grades": grades,
+                    "has_observations": bool(observations),
                     "flags": session_flags(
-                        scenario, session, answers, grades, elapsed, guardrail_hits
+                        scenario, session, answers, grades, elapsed,
+                        guardrail_hits, unverified
                     ),
                 }
             )
         return {"sessions": items, "count": len(items)}
+
+
+def teacher_session_detail(
+    session_id: str, *, db_path: Path | None = None
+) -> dict[str, Any]:
+    """1人ぶんの所見と対話。一覧で気になった行を開いて読むためのもの。"""
+    bootstrap(db_path)
+    with connect(db_path) as conn:
+        session = get_session(conn, session_id)
+        scenario = get_scenario(conn, session["scenario_id"])
+        turns = get_turns(conn, session_id)
+        labels = {i["key"]: i["label"] for i in scenario["rubric"]["items"]}
+        order = [i["key"] for i in scenario["rubric"]["items"]]
+        observations = get_observations(conn, session_id)
+        observations.sort(
+            key=lambda o: order.index(o["rubric_key"])
+            if o["rubric_key"] in order
+            else 99
+        )
+        for obs in observations:
+            obs["label"] = labels.get(obs["rubric_key"], obs["rubric_key"])
+            # 実在しない引用は根拠として出さない。
+            # 捏造された根拠は、根拠がないより悪い。
+            if not obs["quote_verified"]:
+                obs["quote"] = ""
+        return {
+            "session": {
+                "session_id": session["id"],
+                "student_id": session.get("student_id", ""),
+                "student_name": session.get("student_name", ""),
+                "scenario_title": scenario["title"],
+                "status": session["status"],
+                "started_at": session["started_at"],
+                "finished_at": session.get("finished_at"),
+            },
+            "observations": observations,
+            "turns": [
+                {
+                    "speaker": t["speaker"],
+                    "content": t["content"],
+                    "question_index": t["question_index"],
+                }
+                for t in turns
+            ],
+        }
 
 
 def elapsed_seconds(session: dict[str, Any]) -> float | None:
@@ -1670,6 +1927,13 @@ def score_session_locked(
             utc_now(),
         ),
     )
+    if scenario_wants_observations(scenario):
+        # 所見づくりに失敗しても採点は成立させる。
+        # 教員が読む材料が減るだけで、学生の進行は止めない。
+        try:
+            generate_observations(conn, session_id, scenario, turns, adapter)
+        except Exception:  # noqa: BLE001
+            pass
     conn.execute(
         """
         UPDATE sessions
@@ -1773,6 +2037,12 @@ class ArenaHandler(BaseHTTPRequestHandler):
                             self.database_path
                         ),
                     }
+                )
+            elif path.startswith("/api/teacher/sessions/"):
+                self.send_json(
+                    teacher_session_detail(
+                        path.split("/")[4], db_path=self.database_path
+                    )
                 )
             elif path == "/api/teacher/sessions":
                 query = parse_qs(parsed.query)

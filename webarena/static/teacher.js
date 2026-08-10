@@ -99,10 +99,8 @@ function render() {
     flagTd.append(flagCell(s.flags));
     tr.append(flagTd);
 
-    // 行を開くと、その学生の対話をそのまま読める
-    tr.addEventListener("click", () => {
-      window.open(`/api/sessions/${s.session_id}/export`, "_blank", "noopener");
-    });
+    // 行を開くと、所見と対話がその場で開く
+    tr.addEventListener("click", () => toggleDetail(tr, s));
     els.rows.append(tr);
   }
 
@@ -110,6 +108,74 @@ function render() {
   els.summary.textContent =
     `${state.sessions.length}件中 要確認 ${flagged}件` +
     (onlyFlagged ? `（${rows.length}件を表示）` : "");
+}
+
+// 所見は根拠の引用つきで出す。引用が実在しないものはサーバ側で空にしてある
+function renderDetail(detail) {
+  const box = document.createElement("div");
+
+  const obs = document.createElement("div");
+  obs.className = "detail-observations";
+  if (!detail.observations.length) {
+    obs.innerHTML = '<p class="detail-empty">所見はまだありません。</p>';
+  }
+  for (const o of detail.observations) {
+    const row = document.createElement("div");
+    row.className = "observation";
+    const head = document.createElement("p");
+    head.className = "observation-head";
+    head.innerHTML =
+      `<span class="chip chip-${o.grade}">${o.grade}</span>` +
+      `<strong>${o.label}</strong>`;
+    const comment = document.createElement("p");
+    comment.className = "observation-comment";
+    comment.textContent = o.comment;
+    row.append(head, comment);
+    const quote = document.createElement("p");
+    quote.className = o.quote ? "observation-quote" : "observation-noquote";
+    quote.textContent = o.quote
+      ? `「${o.quote}」`
+      : "根拠なし（引用が学生の発言に見つからないため表示しない）";
+    row.append(quote);
+    obs.append(row);
+  }
+
+  const talk = document.createElement("details");
+  talk.className = "detail-turns";
+  const summary = document.createElement("summary");
+  summary.textContent = "対話の全文";
+  talk.append(summary);
+  for (const t of detail.turns) {
+    const p = document.createElement("p");
+    p.className = `turn turn-${t.speaker}`;
+    p.textContent = t.content;
+    talk.append(p);
+  }
+
+  box.append(obs, talk);
+  return box;
+}
+
+async function toggleDetail(tr, session) {
+  const next = tr.nextElementSibling;
+  if (next && next.classList.contains("detail-row")) {
+    next.remove();
+    return;
+  }
+  const row = document.createElement("tr");
+  row.className = "detail-row";
+  const td = document.createElement("td");
+  td.colSpan = 8;
+  td.textContent = "読み込み中";
+  row.append(td);
+  tr.after(row);
+  try {
+    const detail = await fetchJson(`/api/teacher/sessions/${session.session_id}`);
+    td.textContent = "";
+    td.append(renderDetail(detail));
+  } catch (error) {
+    td.textContent = error.message;
+  }
 }
 
 async function load() {

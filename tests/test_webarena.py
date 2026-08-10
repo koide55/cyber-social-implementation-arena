@@ -669,3 +669,139 @@ class TeacherViewTests(unittest.TestCase):
             ),
             1200.0,
         )
+
+
+class ObservationAdapter:
+    """所見づくりの検証用。観点ごとに1回呼ばれることを数える。"""
+
+    model = "fake-model"
+    provider = "ollama"
+
+    def __init__(self, quote="テープとヘッドと制御部があります。"):
+        self.quote = quote
+        self.observe_calls = []
+        self.temperatures = []
+
+    def chat(self, messages, *, purpose, session_id, conn,
+             json_schema=None, temperature=0.3):
+        if purpose == "observe_session":
+            self.observe_calls.append(messages[1]["content"])
+            self.temperatures.append(temperature)
+            return json.dumps(
+                {"grade": "B", "quote": self.quote, "comment": "説明が不足しています。"}
+            )
+        if purpose == "score_session":
+            return json.dumps(
+                {
+                    "total_score": 70,
+                    "subscores": {
+                        "technical_accuracy": 14, "risk_organization": 10,
+                        "social_implementation": 7, "plain_language": 7,
+                        "cutout_resilience": 8, "practical_advice": 5,
+                        "expertise": 11, "trustworthy_attitude": 3,
+                    },
+                    "strengths": ["a"], "improvements": ["b"], "summary": "c",
+                }
+            )
+        return "次の質問です。"
+
+
+class ObservationTests(unittest.TestCase):
+    """点数ではなく、根拠つきの所見を残す。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "arena.sqlite3"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _scenario(self, **over):
+        base = {
+            "rubric": {
+                "items": [
+                    {"key": "technical_accuracy", "label": "定義の正確さ",
+                     "description": "定義を述べられる", "anchors": "A: … / B: … / C: …"},
+                    {"key": "cutout_resilience", "label": "誤った前提の訂正",
+                     "description": "訂正できる", "anchors": "A: … / B: … / C: …",
+                     "questions": [2], "trap": "量子なら停止問題も解ける"},
+                ]
+            }
+        }
+        base.update(over)
+        return base
+
+    def _turns(self):
+        return [
+            {"speaker": "interviewer", "content": "TMの部品は？", "question_index": 0},
+            {"speaker": "player", "content": "テープとヘッドと制御部があります。",
+             "question_index": 0},
+            {"speaker": "interviewer", "content": "量子なら解けますよね？",
+             "question_index": 1},
+            {"speaker": "player", "content": "そうだと思います。", "question_index": 1},
+        ]
+
+    def test_existing_scenarios_do_not_get_observations(self):
+        """anchors を持たない既存シナリオでは所見を作らない。"""
+        self.assertFalse(server.scenario_wants_observations({"rubric": {"items": [
+            {"key": "technical_accuracy", "label": "x"}
+        ]}}))
+        self.assertTrue(server.scenario_wants_observations(self._scenario()))
+
+    def test_scoped_item_sees_only_its_question(self):
+        turns = self._turns()
+        item = self._scenario()["rubric"]["items"][1]
+        scoped = server.turns_for_item(item, turns)
+        self.assertEqual(len(scoped), 2)
+        self.assertIn("量子", scoped[0]["content"])
+
+    def test_unscoped_item_sees_everything(self):
+        turns = self._turns()
+        item = self._scenario()["rubric"]["items"][0]
+        self.assertEqual(len(server.turns_for_item(item, turns)), 4)
+
+    def test_trap_is_passed_to_the_model(self):
+        item = self._scenario()["rubric"]["items"][1]
+        messages = server.observation_messages(item, self._turns()[2:])
+        self.assertIn("誤った前提が仕込まれている", messages[1]["content"])
+        self.assertIn("量子なら停止問題も解ける", messages[1]["content"])
+
+    def test_observations_are_generated_per_item_and_deterministic(self):
+        adapter = ObservationAdapter()
+        server.bootstrap(self.db)
+        with server.connect(self.db) as conn:
+            conn.execute(
+                "INSERT INTO sessions (id, scenario_id, mode, difficulty, status,"
+                " current_question_index, started_at, model_name)"
+                " VALUES ('s1','practice_ai_interview_minimal','practice',"
+                "'normal','questioning',0,'t','m')"
+            )
+            made = server.generate_observations(
+                conn, "s1", self._scenario(), self._turns(), adapter
+            )
+        self.assertEqual(len(made), 2)
+        self.assertEqual(len(adapter.observe_calls), 2)
+        # 同じ回答には必ず同じ所見が出るよう、温度は 0 で呼ぶ
+        self.assertEqual(set(adapter.temperatures), {0.0})
+
+    def test_fabricated_quote_is_marked_and_hidden(self):
+        adapter = ObservationAdapter(quote="学生が書いていない文")
+        server.bootstrap(self.db)
+        with server.connect(self.db) as conn:
+            conn.execute(
+                "INSERT INTO sessions (id, scenario_id, mode, difficulty, status,"
+                " current_question_index, started_at, model_name)"
+                " VALUES ('s2','practice_ai_interview_minimal','practice',"
+                "'normal','questioning',0,'t','m')"
+            )
+            made = server.generate_observations(
+                conn, "s2", self._scenario(), self._turns(), adapter
+            )
+            stored = server.get_observations(conn, "s2")
+        self.assertTrue(all(not m["quote_verified"] for m in made))
+        self.assertTrue(all(not o["quote_verified"] for o in stored))
+
+    def test_unverified_quotes_raise_a_flag(self):
+        flags = server.session_flags(
+            {"must_cover": []}, {"status": server.RESULT},
+            ["x" * 400], {"a": "B"}, 900.0, 0, unverified_quotes=3
+        )
+        self.assertIn("引用の裏取りができない観点 3件", flags)
