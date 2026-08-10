@@ -261,6 +261,35 @@ python3 -m webarena.server --host 0.0.0.0 --port 8000
 **枠の数と口の数は揃える。** 揃えないと片方が遊ぶ。起動時に口の一覧を出し、
 数が合わなければ警告するので、そこで確かめられる。
 
+**`OLLAMA_VULKAN=0` を忘れないこと。** NVIDIA のカードでも、Ollama は
+Vulkan と CUDA の両方を見つけて **Vulkan を選ぶことがある**。実機（RTX 6000 Ada）で
+そうなっていて、`nvidia-smi` では両カードが 75% で回っているのに
+CUDA の 5〜6分の1しか出ていなかった。GPU が動いていることを確かめても
+気づけないので、**ログで backend を見る**しかない。
+
+```bash
+grep -E "selecting GPU backend|inference compute" /tmp/ollama0.log
+```
+
+`library=CUDA` であること。`library=Vulkan` なら遅い。
+
+生成速度を直接測ると分かりやすい（`num_predict` を効かせて `think:false` で）。
+
+```bash
+curl -s http://127.0.0.1:11434/api/chat -d '{"model":"gemma4:latest","think":false,"stream":false,"messages":[{"role":"user","content":"チューリングマシンの構成要素を、200字程度で説明してください。"}],"options":{"temperature":0,"seed":42,"num_predict":300}}' | python3 -c "import json,sys; d=json.load(sys.stdin); print(round(d['eval_count']/(d['eval_duration']/1e9),1), 'tok/s')"
+```
+
+実測値。**backend を間違えると桁が変わる。**
+
+| | tok/s |
+| --- | ---: |
+| RTX 6000 Ada / CUDA | 122〜138 |
+| RTX 6000 Ada / Vulkan | 20〜25 相当 |
+| M系 Mac | 90 |
+
+`OLLAMA_CONTEXT_LENGTH` も指定しておく。既定ではモデルの上限（gemma4 は
+131072）を確保するので、数千トークンしか使わないのに KV キャッシュが無駄に大きい。
+
 列は空いている枠の番号を配り、その番号で口を決める。単純な巡回だと、
 遅い推論があったときに同じ口へ2件行くことがあるためである。
 
