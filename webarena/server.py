@@ -2433,6 +2433,11 @@ def queue_status(db_path: Path | None = None) -> dict[str, Any]:
     return status
 
 
+# 採点をやり直す回数。1回で代替値に落とすと、一度きりの詰まりで
+# 成績の材料が失われる。
+SCORE_ATTEMPTS = env_int("CYBER_ARENA_SCORE_ATTEMPTS", 2, 1)
+
+
 def score_session_locked(
     conn: sqlite3.Connection,
     session_id: str,
@@ -2446,19 +2451,29 @@ def score_session_locked(
     guardrail_count = sum(
         1 for turn in turns if turn["speaker"] == "player_rejected"
     )
-    try:
-        raw = adapter.chat(
-            scoring_messages(scenario, turns, guardrail_count),
-            purpose="score_session",
-            session_id=session_id,
-            conn=conn,
-            json_schema=score_json_schema(),
-            temperature=0.1,
-        )
-        parsed = extract_json_object(raw)
-        parsed["scoring_source"] = getattr(adapter, "provider", "llm")
-        score = normalize_score(parsed)
-    except (LLMError, json.JSONDecodeError, TypeError, ValueError):
+    # 1回で駄目でもすぐ代替値にしない。代替値は字数などから機械的に出す
+    # 数字で、内容を読んだものではない。実機で25人を通したとき、
+    # 2人がここに落ちた。一度きりの詰まりなら、やり直せば通る。
+    score = None
+    for attempt in range(SCORE_ATTEMPTS):
+        try:
+            raw = adapter.chat(
+                scoring_messages(scenario, turns, guardrail_count),
+                purpose="score_session",
+                session_id=session_id,
+                conn=conn,
+                json_schema=score_json_schema(),
+                temperature=0.1,
+            )
+            parsed = extract_json_object(raw)
+            parsed["scoring_source"] = getattr(adapter, "provider", "llm")
+            score = normalize_score(parsed)
+            break
+        except (LLMError, json.JSONDecodeError, TypeError, ValueError):
+            # QueueFullError はここで捕まえない（RuntimeError なので抜ける）。
+            # 混んでいるときは、待たせ続けるより学生に出し直してもらう。
+            continue
+    if score is None:
         score = deterministic_score(
             scenario, turns, getattr(adapter, "provider", "LLM")
         )

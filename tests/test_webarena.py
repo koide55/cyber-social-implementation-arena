@@ -861,6 +861,92 @@ class ErrorDetailTests(unittest.TestCase):
         )
 
 
+class ScoreRetryTests(unittest.TestCase):
+    """1回で駄目でもすぐ代替値にしない。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "arena.sqlite3"
+        self.addCleanup(self.tmp.cleanup)
+        server.bootstrap(self.db)
+        with server.connect(self.db) as conn:
+            conn.execute(
+                "INSERT INTO sessions (id, scenario_id, mode, difficulty, status,"
+                " current_question_index, started_at, model_name)"
+                " VALUES ('r1','practice_ai_interview_minimal','practice',"
+                "'normal','scoring',0,'t','m')"
+            )
+            conn.execute(
+                "INSERT INTO turns (session_id, turn_index, question_index,"
+                " speaker, content, created_at) VALUES"
+                " ('r1',0,0,'interviewer','問','t'),"
+                " ('r1',1,0,'player','テープとヘッドがあります。','t')"
+            )
+            conn.commit()
+
+    class Flaky:
+        """最初の n 回だけ詰まるアダプタ。"""
+
+        model = "m"
+        provider = "ollama"
+
+        def __init__(self, failures):
+            self.failures = failures
+            self.calls = 0
+
+        def chat(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls <= self.failures:
+                raise server.LLMError("HTTP Error 000: timed out")
+            return json.dumps({
+                "total_score": 70,
+                "subscores": {
+                    "technical_accuracy": 14, "risk_organization": 10,
+                    "social_implementation": 7, "plain_language": 7,
+                    "cutout_resilience": 8, "practical_advice": 5,
+                    "expertise": 11, "trustworthy_attitude": 3,
+                },
+                "strengths": ["a"], "weaknesses": ["b"], "best_phrases": ["c"],
+                "improvement_suggestions": ["d"], "overall_comment": "e",
+            })
+
+    def _score(self, adapter):
+        with server.connect(self.db) as conn:
+            scenario = server.get_scenario(conn, "practice_ai_interview_minimal")
+            return server.score_session_locked(conn, "r1", scenario, adapter)
+
+    def test_one_hiccup_does_not_lose_the_real_score(self):
+        adapter = self.Flaky(failures=1)
+        score = self._score(adapter)
+        self.assertEqual(adapter.calls, 2)
+        self.assertEqual(score["scoring_source"], "ollama")
+
+    def test_a_full_queue_is_not_retried(self):
+        """混んでいるときは、待たせ続けるより出し直してもらう。"""
+
+        class Busy:
+            model = "m"
+            provider = "ollama"
+            calls = 0
+
+            def chat(self, messages, **kwargs):
+                type(self).calls += 1
+                raise server.QueueFullError("いま混んでいます")
+
+        adapter = Busy()
+        with self.assertRaises(server.QueueFullError):
+            self._score(adapter)
+        self.assertEqual(Busy.calls, 1)
+
+    def test_it_gives_up_after_the_set_number_of_tries(self):
+        adapter = self.Flaky(failures=99)
+        score = self._score(adapter)
+        self.assertEqual(adapter.calls, server.SCORE_ATTEMPTS)
+        self.assertEqual(score["scoring_source"], "deterministic_fallback")
+        # 教員には代替値だと分かるようにする
+        self.assertTrue(server.scored_by_fallback(score))
+
+
 class GenerationLimitTests(unittest.TestCase):
     """生成量に上限を置く。置かないと止まらないことがある。"""
 
