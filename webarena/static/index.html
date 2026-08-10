@@ -165,11 +165,15 @@
             <p class="eyebrow">Result</p>
             <a id="exportLink" href="#" target="_blank" rel="noreferrer">JSON</a>
           </div>
-          <div class="score-total">
+          <div id="scoreTotalBlock" class="score-total">
             <span id="totalScore">0</span>
             <small>/ 100</small>
           </div>
           <div id="subscoreList" class="subscore-list"></div>
+          <p id="teacherGradedNote" class="score-note hidden">
+            提出を受け付けました。点数は表示しません。
+            AI は点数をつけません。成績は担当教員が判断します。
+          </p>
           <div class="feedback-block">
             <h4>講評</h4>
             <p id="overallComment"></p>

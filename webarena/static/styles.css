@@ -589,3 +589,14 @@ button:hover,
   line-height: 1.5;
   color: #b45309;
 }
+
+/* 点数を出さない回で、その理由を伝える一文 */
+.score-note {
+  margin: 0 0 1rem;
+  padding: 0.7rem 0.9rem;
+  border-left: 3px solid #0b5cad;
+  background: #eef1f5;
+  font-size: 0.85rem;
+  line-height: 1.7;
+  color: #16191d;
+}

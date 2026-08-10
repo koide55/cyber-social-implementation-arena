@@ -861,6 +861,84 @@ class ErrorDetailTests(unittest.TestCase):
         )
 
 
+class StudentFacingScoreTests(unittest.TestCase):
+    """講義の理解度確認では、学生に点数を見せない。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "arena.sqlite3"
+        self.addCleanup(self.tmp.cleanup)
+        server.bootstrap(self.db)
+
+    def _finished(self, session_id, scenario_id):
+        with server.connect(self.db) as conn:
+            conn.execute(
+                "INSERT INTO sessions (id, scenario_id, mode, difficulty, status,"
+                " current_question_index, started_at, model_name, total_score)"
+                " VALUES (?,?,'practice','normal','result',0,'t','m',70)",
+                (session_id, scenario_id),
+            )
+            conn.execute(
+                "INSERT INTO scores (session_id, total_score, technical_accuracy,"
+                " risk_organization, social_implementation, plain_language,"
+                " cutout_resilience, practical_advice, expertise,"
+                " trustworthy_attitude, feedback_json, created_at)"
+                " VALUES (?,70,14,10,7,7,8,5,11,3,?,'t')",
+                (
+                    session_id,
+                    json.dumps({
+                        "total_score": 70,
+                        "subscores": {"technical_accuracy": 14},
+                        "overall_comment": "定義の説明が不足しています。",
+                        "scoring_source": "ollama",
+                    }),
+                ),
+            )
+            conn.commit()
+
+    def test_a_lecture_session_shows_no_numbers(self):
+        self._finished("g1", "lec01_computation_comprehension")
+        with server.connect(self.db) as conn:
+            payload = server.public_session_payload(conn, "g1", include_score=True)
+        self.assertNotIn("total_score", payload["session"])
+        self.assertNotIn("total_score", payload["score"])
+        self.assertNotIn("subscores", payload["score"])
+        self.assertTrue(payload["graded_by_teacher"])
+        # 言葉の講評は残す。学びに使えるため
+        self.assertIn("定義の説明が不足", payload["score"]["overall_comment"])
+
+    def test_the_arena_own_scenarios_keep_their_score(self):
+        """競技の回では点数が意味を持つので消さない。"""
+        self._finished("g2", "practice_ai_interview_minimal")
+        with server.connect(self.db) as conn:
+            payload = server.public_session_payload(conn, "g2", include_score=True)
+        self.assertEqual(payload["score"]["total_score"], 70)
+        self.assertEqual(payload["session"]["total_score"], 70)
+        self.assertNotIn("graded_by_teacher", payload)
+
+    def test_the_export_a_student_can_download_has_no_numbers(self):
+        """画面だけ隠しても JSON を落とせば見えるので、応答から消す。"""
+        self._finished("g3", "lec01_computation_comprehension")
+        payload = server.export_session("g3", db_path=self.db)
+        self.assertNotIn("total_score", payload["session"])
+        self.assertNotIn("total_score", payload["score"])
+        # get_score は scores の列を平置きで混ぜる。subscores を消すだけでは
+        # technical_accuracy: 14 が残っていた。数字が1つも出ないことを見る。
+        for key in server.RUBRIC_MAX:
+            self.assertNotIn(key, payload["score"], f"{key} が学生に見えている")
+        left = json.dumps(payload["score"], ensure_ascii=False)
+        self.assertNotIn("14", left)
+        self.assertNotIn("70", left)
+
+    def test_the_teacher_still_sees_the_score_source(self):
+        """教員側は採点が代替値かどうかを見る必要がある。"""
+        self._finished("g4", "lec01_computation_comprehension")
+        with server.connect(self.db) as conn:
+            score = server.get_score(conn, "g4")
+        self.assertEqual(score["total_score"], 70)
+        self.assertFalse(server.scored_by_fallback(score))
+
+
 class InferenceQueueTests(unittest.TestCase):
     """締切前に集中したときの順番待ち。"""
 

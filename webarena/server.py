@@ -1361,6 +1361,38 @@ def public_session_payload(
     }
     if include_score:
         payload["score"] = get_score(conn, session_id)
+    if scenario.get("requires_student"):
+        hide_numeric_score(payload)
+    return payload
+
+
+def hide_numeric_score(payload: dict[str, Any]) -> dict[str, Any]:
+    """講義の理解度確認では、学生に点数を見せない。
+
+    同じ内容の回答でも総合点は 0 から 42 まで散ることを実測で確かめた
+    （採点は temperature=0.1 で、質問文も毎回生成されるため）。
+    再現しない数字を見せると「なぜ自分は0点か」という話になるが、
+    それは答えの質の差ではない。
+
+    教員が読むのは所見の帯（temperature=0 で再現する）で、そちらは
+    教員用の経路が別に持っている。ここで消すのは学生に見える数字だけ。
+
+    言葉の講評は残す。数字は成績に見えるが、言葉は学びに使えるため。
+    画面だけで隠しても開発者ツールで見えるので、応答から落とす。
+    """
+    session = payload.get("session")
+    if isinstance(session, dict):
+        session.pop("total_score", None)
+    score = payload.get("score")
+    if isinstance(score, dict):
+        score.pop("total_score", None)
+        score.pop("subscores", None)
+        # get_score は scores テーブルの列をそのまま混ぜるので、
+        # 観点ごとの点数が平置きでも残る。subscores を消すだけでは
+        # 学生の JSON に technical_accuracy: 14 が見えていた。
+        for key in RUBRIC_MAX:
+            score.pop(key, None)
+    payload["graded_by_teacher"] = True
     return payload
 
 

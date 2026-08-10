@@ -44,6 +44,8 @@ const els = {
   exportLink: document.querySelector("#exportLink"),
   totalScore: document.querySelector("#totalScore"),
   subscoreList: document.querySelector("#subscoreList"),
+  scoreTotalBlock: document.querySelector("#scoreTotalBlock"),
+  teacherGradedNote: document.querySelector("#teacherGradedNote"),
   overallComment: document.querySelector("#overallComment"),
   bestPhrases: document.querySelector("#bestPhrases"),
   improvements: document.querySelector("#improvements"),
@@ -271,7 +273,12 @@ function renderScore(score, sessionId) {
   }
   els.scorePanel.classList.remove("hidden");
   els.exportLink.href = `/api/sessions/${sessionId}/export?download=1`;
-  els.totalScore.textContent = score.total_score;
+  // 講義の理解度確認では点数を出さない。同じ内容でも総合点は散るので、
+  // 再現しない数字を成績のように見せない。サーバも数字を返さない。
+  const hideNumbers = score.total_score === undefined;
+  els.scoreTotalBlock.classList.toggle("hidden", hideNumbers);
+  els.teacherGradedNote.classList.toggle("hidden", !hideNumbers);
+  els.totalScore.textContent = hideNumbers ? "" : score.total_score;
   els.subscoreList.innerHTML = "";
   const rubricItems = state.scenario?.rubric?.items || [];
   const rubricByKey = Object.fromEntries(rubricItems.map((item) => [item.key, item]));
