@@ -72,16 +72,26 @@ const rubricMax = {
   trustworthy_attitude: 5,
 };
 
+// 締切前は順番待ちが深くなり、サーバが 503 を返すことがある。
+// 学生に押し直させると、そこで諦める人が出る。自動で待って出し直す。
+const QUEUE_RETRY_LIMIT = 5;
+const QUEUE_RETRY_SECONDS = 20;
+
 async function fetchJson(url, options = {}) {
-  const response = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
-  const data = await response.json();
-  if (!response.ok) {
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+      ...options,
+    });
+    const data = await response.json();
+    if (response.ok) return data;
+    if (response.status === 503 && attempt < QUEUE_RETRY_LIMIT) {
+      els.sessionStatus.textContent = `順番待ち（${attempt + 1}回目）`;
+      await new Promise((done) => setTimeout(done, QUEUE_RETRY_SECONDS * 1000));
+      continue;
+    }
     throw new Error(data.error || data.message || "通信エラー");
   }
-  return data;
 }
 
 function setBusy(isBusy) {

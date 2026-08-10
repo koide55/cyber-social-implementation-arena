@@ -1,6 +1,9 @@
 import json
 import os
+import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -424,7 +427,9 @@ class ArenaTest(unittest.TestCase):
         with server.connect(self.db_path) as conn:
             adapter = server.adapter_from_settings(conn)
 
-        self.assertIsInstance(adapter, server.OpenAIAdapter)
+        # 推論はすべて順番待ちの列を通るので、実体は包まれている
+        self.assertIsInstance(adapter, server.QueuedAdapter)
+        self.assertIsInstance(adapter.inner, server.OpenAIAdapter)
         self.assertEqual(adapter.model, "gpt-test")
 
     def test_public_settings_default_to_openai_gpt55_and_env_key(self):
@@ -799,9 +804,287 @@ class ObservationTests(unittest.TestCase):
         self.assertTrue(all(not m["quote_verified"] for m in made))
         self.assertTrue(all(not o["quote_verified"] for o in stored))
 
+    def test_fallback_scoring_raises_a_flag(self):
+        """LLM に届かなかった採点を、黙って混ぜない。"""
+        flags = server.session_flags(
+            {"must_cover": []}, {"status": server.RESULT},
+            ["x" * 400], {"a": "B"}, 900.0, 0, fallback_scored=True
+        )
+        self.assertIn("採点が代替値（LLM に届いていない）", flags)
+        self.assertTrue(
+            server.scored_by_fallback({"scoring_source": "deterministic_fallback"})
+        )
+        self.assertFalse(server.scored_by_fallback({"scoring_source": "ollama"}))
+        self.assertFalse(server.scored_by_fallback(None))
+
     def test_unverified_quotes_raise_a_flag(self):
         flags = server.session_flags(
             {"must_cover": []}, {"status": server.RESULT},
             ["x" * 400], {"a": "B"}, 900.0, 0, unverified_quotes=3
         )
         self.assertIn("引用の裏取りができない観点 3件", flags)
+
+
+class InferenceQueueTests(unittest.TestCase):
+    """締切前に集中したときの順番待ち。"""
+
+    def test_concurrency_is_capped(self):
+        queue = server.InferenceQueue(limit=2, max_wait=10.0, max_depth=50)
+        peak = [0]
+        live = [0]
+        lock = threading.Lock()
+        release = threading.Event()
+
+        def work():
+            with lock:
+                live[0] += 1
+                peak[0] = max(peak[0], live[0])
+            release.wait(5.0)
+            with lock:
+                live[0] -= 1
+
+        threads = [threading.Thread(target=queue.run, args=(work,)) for _ in range(8)]
+        for t in threads:
+            t.start()
+        time.sleep(0.3)
+        self.assertEqual(queue.stats()["running"], 2)
+        self.assertEqual(queue.stats()["waiting"], 6)
+        release.set()
+        for t in threads:
+            t.join(5.0)
+        self.assertEqual(peak[0], 2)
+
+    def test_first_in_is_served_first(self):
+        """Semaphore は順番を守らないので、自前の列が守れているかを見る。"""
+        queue = server.InferenceQueue(limit=1, max_wait=10.0, max_depth=50)
+        order = []
+        gate = threading.Event()
+        started = []
+
+        def hold():
+            gate.wait(5.0)
+
+        holder = threading.Thread(target=queue.run, args=(hold,))
+        holder.start()
+        time.sleep(0.2)
+
+        def worker(n):
+            started.append(n)
+            queue.run(lambda: order.append(n))
+
+        threads = []
+        for n in range(6):
+            t = threading.Thread(target=worker, args=(n,))
+            t.start()
+            # 並んだ順を確実にするため、1つずつ列に入れる
+            time.sleep(0.08)
+            threads.append(t)
+        gate.set()
+        holder.join(5.0)
+        for t in threads:
+            t.join(5.0)
+        self.assertEqual(order, list(range(6)))
+
+    def test_too_deep_a_queue_is_refused_immediately(self):
+        """待たせても間に合わないなら、その場で断る。"""
+        queue = server.InferenceQueue(limit=1, max_wait=10.0, max_depth=2)
+        gate = threading.Event()
+        threads = [
+            threading.Thread(target=queue.run, args=(lambda: gate.wait(5.0),))
+            for _ in range(3)
+        ]
+        for t in threads:
+            t.start()
+        time.sleep(0.3)
+        with self.assertRaises(server.QueueFullError) as caught:
+            queue.acquire()
+        self.assertIn("順番待ち", str(caught.exception))
+        gate.set()
+        for t in threads:
+            t.join(5.0)
+        self.assertEqual(queue.stats()["rejected"], 1)
+
+    def test_waiting_too_long_gives_up_instead_of_degrading(self):
+        queue = server.InferenceQueue(limit=1, max_wait=0.2, max_depth=50)
+        gate = threading.Event()
+        holder = threading.Thread(target=queue.run, args=(lambda: gate.wait(5.0),))
+        holder.start()
+        time.sleep(0.1)
+        with self.assertRaises(server.QueueFullError):
+            queue.acquire()
+        gate.set()
+        holder.join(5.0)
+        # 諦めた人が抜けても、後ろの人は詰まらない
+        self.assertEqual(queue.run(lambda: "ok"), "ok")
+
+    def test_giving_up_does_not_block_those_behind(self):
+        """順番を待たずに抜けた番号を、列が飛ばせているか。"""
+        queue = server.InferenceQueue(limit=1, max_wait=0.3, max_depth=50)
+        gate = threading.Event()
+        holder = threading.Thread(target=queue.run, args=(lambda: gate.wait(5.0),))
+        holder.start()
+        time.sleep(0.1)
+
+        gave_up = []
+
+        def quitter():
+            try:
+                queue.acquire()
+            except server.QueueFullError:
+                gave_up.append(True)
+
+        threads = [threading.Thread(target=quitter) for _ in range(3)]
+        for t in threads:
+            t.start()
+            time.sleep(0.05)
+        for t in threads:
+            t.join(5.0)
+        self.assertEqual(len(gave_up), 3)
+        gate.set()
+        holder.join(5.0)
+        self.assertEqual(queue.run(lambda: "ok"), "ok")
+
+    def test_adapter_goes_through_the_queue(self):
+        queue = server.InferenceQueue(limit=1, max_wait=5.0, max_depth=50)
+        inner = FakeAdapter()
+        adapter = server.QueuedAdapter(inner, queue)
+        self.assertEqual(adapter.model, inner.model)
+        adapter.chat(
+            [{"role": "user", "content": "x"}],
+            purpose="reporter_question",
+            session_id=None,
+            conn=None,
+        )
+        self.assertEqual(queue.stats()["admitted"], 1)
+        self.assertEqual(queue.stats()["running"], 0)
+
+
+class ObservationJobTests(unittest.TestCase):
+    """所見づくりは学生を待たせず、後ろで順番に片づける。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "arena.sqlite3"
+        self.addCleanup(self.tmp.cleanup)
+        server.bootstrap(self.db)
+
+    def _session(self, session_id):
+        with server.connect(self.db) as conn:
+            conn.execute(
+                "INSERT INTO sessions (id, scenario_id, mode, difficulty, status,"
+                " current_question_index, started_at, model_name)"
+                " VALUES (?,'practice_ai_interview_minimal','practice',"
+                "'normal','result',0,'t','m')",
+                (session_id,),
+            )
+            conn.commit()
+
+    def test_a_job_is_claimed_only_once(self):
+        self._session("j1")
+        with server.connect(self.db) as conn:
+            server.enqueue_observations(conn, "j1")
+            conn.commit()
+        with server.connect(self.db) as conn:
+            first = server.claim_observation_job(conn)
+        with server.connect(self.db) as conn:
+            second = server.claim_observation_job(conn)
+        self.assertEqual(first, "j1")
+        self.assertIsNone(second)
+
+    def test_a_failed_job_is_retried_then_given_up_on(self):
+        self._session("j2")
+        with server.connect(self.db) as conn:
+            server.enqueue_observations(conn, "j2")
+            conn.commit()
+        for _ in range(server.OBSERVATION_MAX_ATTEMPTS):
+            with server.connect(self.db) as conn:
+                self.assertEqual(server.claim_observation_job(conn), "j2")
+                server.finish_observation_job(conn, "j2", "LLMError: timeout")
+        with server.connect(self.db) as conn:
+            self.assertIsNone(server.claim_observation_job(conn))
+        self.assertEqual(server.queue_status(self.db)["observations"]["failed"], 1)
+
+    def test_jobs_left_running_by_a_restart_are_requeued(self):
+        self._session("j3")
+        with server.connect(self.db) as conn:
+            server.enqueue_observations(conn, "j3")
+            conn.commit()
+        with server.connect(self.db) as conn:
+            server.claim_observation_job(conn)
+        self.assertEqual(server.queue_status(self.db)["observations"]["running"], 1)
+        self.assertEqual(server.requeue_stale_observation_jobs(self.db), 1)
+        self.assertEqual(server.queue_status(self.db)["observations"]["pending"], 1)
+
+    def test_the_write_lock_is_released_between_observations(self):
+        """所見を作っている最中でも、他の学生が書き込めること。
+
+        観点ごとに確定させないと、8回の推論のあいだロックを握り続け、
+        答え終わった学生が "database is locked" で弾かれる。実際に起きた。
+        """
+        db = self.db
+        blocked = []
+
+        class LockProbeAdapter(ObservationAdapter):
+            def chat(self, messages, **kwargs):
+                if kwargs.get("purpose") == "observe_session":
+                    # 別の学生が答えを書き込む場面を模す
+                    other = sqlite3.connect(db, timeout=0.5)
+                    try:
+                        other.execute(
+                            "INSERT INTO turns (session_id, turn_index,"
+                            " question_index, speaker, content, created_at)"
+                            " VALUES ('j5', ?, 0, 'player', 'x', 't')",
+                            (len(self.observe_calls) + 100,),
+                        )
+                        other.commit()
+                    except sqlite3.OperationalError as exc:
+                        blocked.append(str(exc))
+                    finally:
+                        other.close()
+                return super().chat(messages, **kwargs)
+
+        self._session("j5")
+        adapter = LockProbeAdapter()
+        with server.connect(self.db) as conn:
+            scenario = server.get_scenario(conn, "practice_ai_interview_minimal")
+            turns = [
+                {"speaker": "interviewer", "content": "問", "question_index": 0},
+                {"speaker": "player", "content": "テープとヘッドがあります。",
+                 "question_index": 0},
+            ]
+            server.generate_observations(conn, "j5", scenario, turns, adapter)
+        self.assertEqual(blocked, [])
+
+    def test_scoring_queues_observations_instead_of_waiting_for_them(self):
+        """学生の待ち時間から8回の推論を外す。"""
+        adapter = ObservationAdapter()
+        self._session("j4")
+        with server.connect(self.db) as conn:
+            # 実物のシナリオに判定の目安だけを足して、所見の対象にする
+            scenario = server.get_scenario(conn, "practice_ai_interview_minimal")
+            scenario["rubric"]["items"] = [
+                {"key": "technical_accuracy", "label": "定義の正確さ",
+                 "description": "d", "anchors": "A/B/C"}
+            ]
+            conn.execute(
+                "INSERT INTO turns (session_id, turn_index, question_index,"
+                " speaker, content, created_at) VALUES"
+                " ('j4',0,0,'interviewer','問','t'),"
+                " ('j4',1,0,'player','テープとヘッドと制御部があります。','t')"
+            )
+            conn.commit()
+            server.score_session_locked(conn, "j4", scenario, adapter)
+            conn.commit()
+        # 採点は終わっているが、所見はまだ作られていない
+        self.assertEqual(adapter.observe_calls, [])
+        self.assertEqual(server.queue_status(self.db)["observations"]["pending"], 1)
+
+        # 働き手はシナリオを DB から読み直すので、観点は8つに戻る。
+        # つまり学生は8回ぶんの推論を待たされずに済んでいる。
+        self.assertEqual(
+            server.drain_observation_jobs(db_path=self.db, adapter=adapter), 1
+        )
+        self.assertEqual(len(adapter.observe_calls), 8)
+        with server.connect(self.db) as conn:
+            self.assertEqual(len(server.get_observations(conn, "j4")), 8)
+        self.assertEqual(server.queue_status(self.db)["observations"]["done"], 1)

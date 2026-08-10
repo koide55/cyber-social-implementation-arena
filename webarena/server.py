@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
@@ -73,6 +73,20 @@ def sqlite_timeout_seconds() -> float:
     except ValueError:
         return DEFAULT_SQLITE_TIMEOUT_SECONDS
     return max(1.0, timeout)
+
+
+def env_int(name: str, default: int, minimum: int = 0) -> int:
+    try:
+        return max(minimum, int(os.environ.get(name, "")))
+    except ValueError:
+        return default
+
+
+def env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    try:
+        return max(minimum, float(os.environ.get(name, "")))
+    except ValueError:
+        return default
 
 
 def default_https_context() -> ssl.SSLContext:
@@ -257,6 +271,18 @@ def init_db(db_path: Path | None = None) -> None:
                 quote_verified INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 UNIQUE (session_id, rubric_key),
+                FOREIGN KEY (session_id) REFERENCES sessions(id)
+            );
+
+            -- 所見づくりの順番待ち。学生の待ち時間から外して、
+            -- 空いている時間に片づけるために使う。
+            CREATE TABLE IF NOT EXISTS observation_jobs (
+                session_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
                 FOREIGN KEY (session_id) REFERENCES sessions(id)
             );
             """
@@ -584,6 +610,155 @@ class LLMError(RuntimeError):
     pass
 
 
+class QueueFullError(RuntimeError):
+    """順番待ちが深すぎる。待たせても間に合わないので、その場で断る。
+
+    黙って待たせ続けると、推論の制限時間を超えて LLMError になり、
+    採点は当てにならない代替値に落ちる。成績の材料が静かに劣化するより、
+    「いま混んでいます」と伝えて出し直してもらうほうがよい。
+    """
+
+
+class InferenceQueue:
+    """推論の順番待ち。締切前に集中したときに、順番を守って捌く。
+
+    実測（gemma4 / M系 Mac）では、Ollama 自身は詰まっても壊れず、
+    処理量は毎秒0.8件でほぼ一定だった。壊れるのは待ち時間のほうで、
+    同時48件で末尾が59.4秒に達する。arena の推論の制限時間は60秒なので、
+    **学生6人が同時に終わるだけで制限時間に届く。**
+    1セッションの終わりは採点1回＋所見8回＝9件の推論だからである。
+
+    そこで、待つ場所を Ollama の中から手元に移す。手元で待たせれば、
+
+      - 先に来た人が先に通る（Semaphore は順番を守らないので自前で持つ）
+      - 何件待っているかが見える
+      - 待ちすぎたら、黙って劣化させずに断れる
+
+    同時実行数を絞っても処理量は変わらない。変わるのは、
+    待ち行列が見えるかどうかと、静かに壊れるかどうかである。
+    """
+
+    def __init__(
+        self,
+        limit: int | None = None,
+        max_wait: float | None = None,
+        max_depth: int | None = None,
+    ) -> None:
+        # 既定は 1。並列に走らせても速くならないことを実測で確かめた。
+        # 学生6人・全10問を通したとき、並列1で648秒、並列4で676秒。
+        # 処理量は変わらず、1件あたりの待ち時間だけが4倍になる。
+        # その結果、並列4では6人全員が推論の制限時間を超えて
+        # 代替値の採点に落ちた（並列1では5人が本物の採点で通った）。
+        self.limit = limit if limit is not None else env_int(
+            "CYBER_ARENA_INFERENCE_LIMIT", 1, 1
+        )
+        self.max_wait = max_wait if max_wait is not None else env_float(
+            "CYBER_ARENA_QUEUE_MAX_WAIT", 600.0, 1.0
+        )
+        self.max_depth = max_depth if max_depth is not None else env_int(
+            "CYBER_ARENA_QUEUE_MAX_DEPTH", 64, 1
+        )
+        self._cond = threading.Condition()
+        self._next_ticket = 0
+        self._serving = 0
+        self._abandoned: set[int] = set()
+        self._running = 0
+        self._waiting = 0
+        self._admitted = 0
+        self._rejected = 0
+        self._wait_total = 0.0
+        self._wait_max = 0.0
+
+    def _skip_abandoned(self) -> None:
+        while self._serving in self._abandoned:
+            self._abandoned.discard(self._serving)
+            self._serving += 1
+
+    def acquire(self) -> float:
+        """自分の順番が来るまで待つ。待った秒数を返す。"""
+        with self._cond:
+            if self._waiting >= self.max_depth:
+                self._rejected += 1
+                raise QueueFullError(
+                    f"いま {self._waiting} 件が順番待ちです。"
+                    "しばらく待ってから、もう一度送ってください。"
+                )
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            self._waiting += 1
+            started = time.monotonic()
+            deadline = started + self.max_wait
+            while True:
+                self._skip_abandoned()
+                if self._serving == ticket and self._running < self.limit:
+                    waited = time.monotonic() - started
+                    self._serving += 1
+                    self._waiting -= 1
+                    self._running += 1
+                    self._admitted += 1
+                    self._wait_total += waited
+                    self._wait_max = max(self._wait_max, waited)
+                    self._cond.notify_all()
+                    return waited
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._waiting -= 1
+                    self._abandoned.add(ticket)
+                    self._skip_abandoned()
+                    self._rejected += 1
+                    self._cond.notify_all()
+                    raise QueueFullError(
+                        f"{self.max_wait:.0f}秒待っても順番が来ませんでした。"
+                        "しばらく待ってから、もう一度送ってください。"
+                    )
+                self._cond.wait(remaining)
+
+    def release(self) -> None:
+        with self._cond:
+            self._running -= 1
+            self._cond.notify_all()
+
+    def run(self, work: Callable[[], Any]) -> Any:
+        self.acquire()
+        try:
+            return work()
+        finally:
+            self.release()
+
+    def stats(self) -> dict[str, Any]:
+        with self._cond:
+            mean = self._wait_total / self._admitted if self._admitted else 0.0
+            return {
+                "limit": self.limit,
+                "running": self._running,
+                "waiting": self._waiting,
+                "admitted": self._admitted,
+                "rejected": self._rejected,
+                "mean_wait_seconds": round(mean, 1),
+                "max_wait_seconds": round(self._wait_max, 1),
+            }
+
+
+_INFERENCE_QUEUE: InferenceQueue | None = None
+_INFERENCE_QUEUE_LOCK = threading.Lock()
+
+
+def inference_queue() -> InferenceQueue:
+    global _INFERENCE_QUEUE
+    with _INFERENCE_QUEUE_LOCK:
+        if _INFERENCE_QUEUE is None:
+            _INFERENCE_QUEUE = InferenceQueue()
+        return _INFERENCE_QUEUE
+
+
+def reset_inference_queue(queue: InferenceQueue | None = None) -> InferenceQueue:
+    """試験用に列を差し替える。"""
+    global _INFERENCE_QUEUE
+    with _INFERENCE_QUEUE_LOCK:
+        _INFERENCE_QUEUE = queue or InferenceQueue()
+        return _INFERENCE_QUEUE
+
+
 class ChatAdapter:
     provider = "base"
 
@@ -664,13 +839,19 @@ class OllamaAdapter(ChatAdapter):
         self,
         model: str | None = None,
         endpoint: str | None = None,
-        timeout: float = 60.0,
+        timeout: float | None = None,
     ) -> None:
+        # 制限時間は「Ollama が詰まった」ことの検出に使う。
+        # 混雑を捌くのは順番待ちの列の仕事なので、短くしてはいけない。
+        # 実測では、混雑なしでも採点1回に31秒かかる（gemma4 / 全10問）。
+        # 60秒だと少し混んだだけで超え、当てにならない代替値に落ちていた。
+        self.timeout = timeout if timeout is not None else env_float(
+            "CYBER_ARENA_LLM_TIMEOUT", 300.0, 10.0
+        )
         self.model = model or os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
         self.endpoint = endpoint or os.environ.get(
             "CYBER_ARENA_OLLAMA_URL", "http://127.0.0.1:11434/api/chat"
         )
-        self.timeout = timeout
 
     def chat(
         self,
@@ -833,6 +1014,29 @@ def strict_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return copied
 
 
+class QueuedAdapter(ChatAdapter):
+    """推論を順番待ちの列に通す。
+
+    包むだけなので、呼ぶ側は列があることを知らなくてよい。
+    質問づくり・採点・所見づくりのすべてが同じ列に並ぶ。
+    """
+
+    def __init__(self, inner: ChatAdapter, queue: InferenceQueue | None = None) -> None:
+        self.inner = inner
+        self.queue = queue or inference_queue()
+        self.provider = getattr(inner, "provider", "base")
+        self.model = getattr(inner, "model", "")
+
+    def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+        return self.queue.run(lambda: self.inner.chat(messages, **kwargs))
+
+
+def queued(adapter: ChatAdapter) -> ChatAdapter:
+    if isinstance(adapter, QueuedAdapter):
+        return adapter
+    return QueuedAdapter(adapter)
+
+
 def adapter_from_settings(
     conn: sqlite3.Connection,
     *,
@@ -847,11 +1051,11 @@ def adapter_from_settings(
             conn, "openai_model", os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
         )
         api_key = os.environ.get("OPENAI_API_KEY") or get_setting(conn, "openai_api_key", "")
-        return OpenAIAdapter(model=selected_model, api_key=api_key)
+        return queued(OpenAIAdapter(model=selected_model, api_key=api_key))
     selected_model = model or get_setting(
         conn, "ollama_model", os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
     )
-    return OllamaAdapter(model=selected_model)
+    return queued(OllamaAdapter(model=selected_model))
 
 
 def adapter_from_request(
@@ -860,7 +1064,7 @@ def adapter_from_request(
     provider = str(body.get("provider") or "").strip() or None
     model = str(body.get("model") or "").strip() or None
     if provider == "openai" and str(body.get("openai_api_key") or "").strip():
-        return OpenAIAdapter(
+        return queued(OpenAIAdapter(
             model=model
             or get_setting(
                 conn,
@@ -868,7 +1072,7 @@ def adapter_from_request(
                 os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL),
             ),
             api_key=str(body["openai_api_key"]).strip(),
-        )
+        ))
     return adapter_from_settings(conn, provider=provider, model=model)
 
 
@@ -1209,6 +1413,14 @@ def answer_session(
             raise ValueError(f"session is not answerable: {session['status']}")
 
         scenario = get_scenario(conn, session["scenario_id"])
+        if session["status"] == SCORING:
+            # 前回、採点が順番待ちで中断していた場合。
+            # 回答はすでに記録してあるので、二重に積まずに採点だけやり直す。
+            score = score_session_locked(conn, session_id, scenario, adapter)
+            payload = public_session_payload(conn, session_id, include_score=True)
+            payload.update({"accepted": True, "completed": True, "score": score})
+            return payload
+
         question_index = int(session["current_question_index"])
         flags = guardrail_check(clean_answer)
         if not flags["accepted"]:
@@ -1642,6 +1854,10 @@ def generate_observations(
                 utc_now(),
             ),
         )
+        # 観点ごとに確定させる。まとめて最後に書くと、8回の推論のあいだ
+        # 書き込みロックを握り続け、答え終わった学生が
+        # "database is locked" で弾かれる（実際に起きた）。
+        conn.commit()
         made.append(record)
     return made
 
@@ -1702,6 +1918,7 @@ def session_flags(
     elapsed: float | None,
     guardrail_hits: int,
     unverified_quotes: int = 0,
+    fallback_scored: bool = False,
 ) -> list[str]:
     """教員が必ず目を通すべきものを浮かせる。
 
@@ -1733,7 +1950,16 @@ def session_flags(
         flags.append(f"ガードレール抵触 {guardrail_hits}件")
     if unverified_quotes >= 2:
         flags.append(f"引用の裏取りができない観点 {unverified_quotes}件")
+    if fallback_scored:
+        # LLM に届かなかったときの代替値。字数などから機械的に出した数字で、
+        # 内容を読んだものではない。黙って混ぜると教員の判断を誤らせる。
+        flags.append("採点が代替値（LLM に届いていない）")
     return flags
+
+
+def scored_by_fallback(score: dict[str, Any] | None) -> bool:
+    """LLM に届かず、字数などから機械的に出した点数かどうか。"""
+    return bool(score) and score.get("scoring_source") == "deterministic_fallback"
 
 
 def teacher_sessions(
@@ -1765,6 +1991,7 @@ def teacher_sessions(
             observations = get_observations(conn, session["id"])
             grades: dict[str, str] = {}
             unverified = 0
+            score = get_score(conn, session["id"])
             if observations:
                 # 所見があるならそちらを使う。根拠の引用がついている分、
                 # 数値を帯に均したものより教員が確かめやすい。
@@ -1772,13 +1999,11 @@ def teacher_sessions(
                     grades[obs["rubric_key"]] = obs["grade"]
                     if not obs["quote_verified"]:
                         unverified += 1
-            else:
-                score = get_score(conn, session["id"])
-                if score:
-                    for item in scenario["rubric"]["items"]:
-                        key = item["key"]
-                        if key in score:
-                            grades[key] = grade_band(int(score[key]), int(item["max"]))
+            elif score:
+                for item in scenario["rubric"]["items"]:
+                    key = item["key"]
+                    if key in score:
+                        grades[key] = grade_band(int(score[key]), int(item["max"]))
             elapsed = elapsed_seconds(session)
             items.append(
                 {
@@ -1797,7 +2022,8 @@ def teacher_sessions(
                     "has_observations": bool(observations),
                     "flags": session_flags(
                         scenario, session, answers, grades, elapsed,
-                        guardrail_hits, unverified
+                        guardrail_hits, unverified,
+                        fallback_scored=scored_by_fallback(score),
                     ),
                 }
             )
@@ -1872,6 +2098,166 @@ def get_score(conn: sqlite3.Connection, session_id: str) -> dict[str, Any] | Non
     return data
 
 
+OBSERVATION_MAX_ATTEMPTS = 3
+
+
+def enqueue_observations(conn: sqlite3.Connection, session_id: str) -> None:
+    """所見づくりを順番待ちに積む。学生はここで待たない。"""
+    now = utc_now()
+    conn.execute(
+        """
+        INSERT INTO observation_jobs (
+            session_id, status, attempts, error, created_at, updated_at
+        ) VALUES (?, 'pending', 0, '', ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+            status = 'pending', attempts = 0, error = '', updated_at = excluded.updated_at
+        """,
+        (session_id, now, now),
+    )
+
+
+def claim_observation_job(conn: sqlite3.Connection) -> str | None:
+    """先に積まれたものから1件、自分のものにする。
+
+    UPDATE の条件に status='pending' を残してあるので、
+    働き手が複数いても同じ回答を二重に採らない。
+    """
+    row = conn.execute(
+        "SELECT session_id FROM observation_jobs"
+        " WHERE status = 'pending' AND attempts < ?"
+        " ORDER BY created_at, rowid LIMIT 1",
+        (OBSERVATION_MAX_ATTEMPTS,),
+    ).fetchone()
+    if row is None:
+        return None
+    session_id = row["session_id"]
+    changed = conn.execute(
+        "UPDATE observation_jobs SET status = 'running', attempts = attempts + 1,"
+        " updated_at = ? WHERE session_id = ? AND status = 'pending'",
+        (utc_now(), session_id),
+    ).rowcount
+    conn.commit()
+    return session_id if changed else None
+
+
+def finish_observation_job(
+    conn: sqlite3.Connection, session_id: str, error: str = ""
+) -> None:
+    if not error:
+        status = "done"
+    else:
+        row = conn.execute(
+            "SELECT attempts FROM observation_jobs WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        attempts = int(row["attempts"]) if row else OBSERVATION_MAX_ATTEMPTS
+        # 何度も試して駄目なら諦める。教員には所見なしとして見える
+        status = "pending" if attempts < OBSERVATION_MAX_ATTEMPTS else "failed"
+    conn.execute(
+        "UPDATE observation_jobs SET status = ?, error = ?, updated_at = ?"
+        " WHERE session_id = ?",
+        (status, error[:500], utc_now(), session_id),
+    )
+    conn.commit()
+
+
+def run_observation_job(
+    session_id: str,
+    *,
+    db_path: Path | None = None,
+    adapter: ChatAdapter | None = None,
+) -> bool:
+    with connect(db_path) as conn:
+        try:
+            session = get_session(conn, session_id)
+            scenario = get_scenario(conn, session["scenario_id"])
+            use = adapter or adapter_from_settings(
+                conn,
+                provider=session.get("model_provider", default_provider_name()),
+                model=session.get("model_name"),
+            )
+            generate_observations(
+                conn, session_id, scenario, get_turns(conn, session_id), use
+            )
+        except Exception as exc:  # noqa: BLE001
+            finish_observation_job(conn, session_id, f"{type(exc).__name__}: {exc}")
+            return False
+        finish_observation_job(conn, session_id)
+        return True
+
+
+def drain_observation_jobs(
+    *,
+    db_path: Path | None = None,
+    adapter: ChatAdapter | None = None,
+    limit: int | None = None,
+) -> int:
+    """順番待ちの所見づくりを片づける。働き手と試験の両方から呼ぶ。"""
+    handled = 0
+    while limit is None or handled < limit:
+        with connect(db_path) as conn:
+            session_id = claim_observation_job(conn)
+        if session_id is None:
+            break
+        run_observation_job(session_id, db_path=db_path, adapter=adapter)
+        handled += 1
+    return handled
+
+
+def requeue_stale_observation_jobs(db_path: Path | None = None) -> int:
+    """途中で落ちた分を積み直す。
+
+    締切前に再起動すると 'running' のまま取り残される。
+    誰も拾わなくなるので、起動時に戻す。
+    """
+    with connect(db_path) as conn:
+        changed = conn.execute(
+            "UPDATE observation_jobs SET status = 'pending', updated_at = ?"
+            " WHERE status = 'running'",
+            (utc_now(),),
+        ).rowcount
+        conn.commit()
+        return changed
+
+
+class ObservationWorker(threading.Thread):
+    """所見づくりを、学生がいない時間に少しずつ進める働き手。"""
+
+    def __init__(self, db_path: Path | None = None, poll_seconds: float = 2.0) -> None:
+        super().__init__(daemon=True, name="observation-worker")
+        self.db_path = db_path
+        self.poll_seconds = poll_seconds
+        self._stop = threading.Event()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                handled = drain_observation_jobs(db_path=self.db_path, limit=1)
+            except Exception:  # noqa: BLE001
+                handled = 0
+            if not handled:
+                self._stop.wait(self.poll_seconds)
+
+
+def queue_status(db_path: Path | None = None) -> dict[str, Any]:
+    """いま何件待っているか。教員と運用が見るための数字。"""
+    status = {"inference": inference_queue().stats()}
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM observation_jobs GROUP BY status"
+        ).fetchall()
+    counts = {row["status"]: int(row["n"]) for row in rows}
+    status["observations"] = {
+        "pending": counts.get("pending", 0),
+        "running": counts.get("running", 0),
+        "done": counts.get("done", 0),
+        "failed": counts.get("failed", 0),
+    }
+    return status
+
+
 def score_session_locked(
     conn: sqlite3.Connection,
     session_id: str,
@@ -1928,12 +2314,10 @@ def score_session_locked(
         ),
     )
     if scenario_wants_observations(scenario):
-        # 所見づくりに失敗しても採点は成立させる。
-        # 教員が読む材料が減るだけで、学生の進行は止めない。
-        try:
-            generate_observations(conn, session_id, scenario, turns, adapter)
-        except Exception:  # noqa: BLE001
-            pass
+        # 所見は教員が読むもので、学生は待つ必要がない。
+        # 1セッションあたり8回の推論を学生の待ち時間から外すと、
+        # 締切前に混む場所が 9件/人 から 1件/人 に減る。
+        enqueue_observations(conn, session_id)
     conn.execute(
         """
         UPDATE sessions
@@ -2026,6 +2410,8 @@ class ArenaHandler(BaseHTTPRequestHandler):
         try:
             if path in ("/health", "/healthz"):
                 self.send_json({"ok": True, "time": utc_now()})
+            elif path == "/api/queue":
+                self.send_json(queue_status(self.database_path))
             elif path == "/api/settings":
                 self.send_json(public_settings(self.database_path))
             elif path == "/api/scenarios":
@@ -2056,6 +2442,9 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 self.serve_static(path)
             else:
                 self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
+        except QueueFullError as exc:
+            # 待たせて劣化させるより、混んでいると伝えて出し直してもらう
+            self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
         except ValidationError as exc:
             self.send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
         except ValueError as exc:
@@ -2091,6 +2480,8 @@ class ArenaHandler(BaseHTTPRequestHandler):
                     adapter=self.adapter or session_adapter,
                 )
                 self.send_json(payload, HTTPStatus.CREATED.value)
+            elif path == "/api/queue":
+                self.send_json(queue_status(self.database_path))
             elif path == "/api/settings":
                 body = self.read_json()
                 payload = update_settings(body, db_path=self.database_path)
@@ -2121,6 +2512,9 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
         except json.JSONDecodeError:
             self.send_error_json(HTTPStatus.BAD_REQUEST, "invalid json")
+        except QueueFullError as exc:
+            # 待たせて劣化させるより、混んでいると伝えて出し直してもらう
+            self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
         except ValidationError as exc:
             self.send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
         except ValueError as exc:
@@ -2198,14 +2592,32 @@ def main() -> None:
     args = parser.parse_args()
 
     bootstrap(args.db)
+    stale = requeue_stale_observation_jobs(args.db)
+    if stale:
+        print(f"Requeued {stale} observation job(s) left running by a previous run.")
+    workers = [
+        ObservationWorker(args.db)
+        for _ in range(env_int("CYBER_ARENA_OBSERVATION_WORKERS", 1, 1))
+    ]
+    for worker in workers:
+        worker.start()
+
     server = ThreadingHTTPServer((args.host, args.port), make_handler(args.db))
+    queue = inference_queue()
     print(f"Cyber Social Implementation Arena: http://{args.host}:{args.port}")
     print("LLM endpoints are used only by the backend adapter.")
+    print(
+        f"Inference queue: {queue.limit} concurrent, "
+        f"max wait {queue.max_wait:.0f}s, max depth {queue.max_depth}; "
+        f"{len(workers)} observation worker(s)."
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down.")
     finally:
+        for worker in workers:
+            worker.stop()
         server.server_close()
 
 

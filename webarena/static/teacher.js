@@ -8,7 +8,7 @@ const els = {
   empty: document.querySelector("#empty"),
 };
 
-const state = { sessions: [], labels: {} };
+const state = { sessions: [], labels: {}, queue: null };
 
 async function fetchJson(url, options) {
   const response = await fetch(url, options);
@@ -105,9 +105,16 @@ function render() {
   }
 
   const flagged = state.sessions.filter((s) => s.flags.length).length;
+  // 所見が空の行があるとき、それが不具合か順番待ちかを区別できるようにする
+  const q = state.queue;
+  const backlog =
+    q && q.pending + q.running > 0 ? `　所見を作成中 ${q.pending + q.running}件` : "";
+  const failed = q && q.failed ? `　所見づくりに失敗 ${q.failed}件` : "";
   els.summary.textContent =
     `${state.sessions.length}件中 要確認 ${flagged}件` +
-    (onlyFlagged ? `（${rows.length}件を表示）` : "");
+    (onlyFlagged ? `（${rows.length}件を表示）` : "") +
+    backlog +
+    failed;
 }
 
 // 所見は根拠の引用つきで出す。引用が実在しないものはサーバ側で空にしてある
@@ -185,6 +192,10 @@ async function load() {
     : "/api/teacher/sessions";
   const payload = await fetchJson(url);
   state.sessions = payload.sessions;
+  // 順番待ちが見えないと、所見が空の理由が分からない
+  state.queue = await fetchJson("/api/queue")
+    .then((q) => q.observations)
+    .catch(() => null);
   render();
 }
 
