@@ -428,7 +428,24 @@ def public_default_scenario_id(db_path: Path | None = None) -> str:
         return resolve_default_scenario_id(conn)
 
 
-def list_scenarios(db_path: Path | None = None) -> list[dict[str, Any]]:
+# 入口の種類。講義の理解度確認と、もともとの競技を分けて出す。
+# 混ざっていると、学生は13回ぶんの中から自分の回を探すことになり、
+# 競技の利用者は関係のない講義シナリオを13本見ることになる。
+TRACK_LECTURE = "lecture"
+TRACK_ARENA = "arena"
+
+
+def scenario_track(scenario: dict[str, Any]) -> str:
+    """シナリオがどちらの入口のものか。
+
+    requires_student を立てているものが講義の回である。
+    """
+    return TRACK_LECTURE if scenario.get("requires_student") else TRACK_ARENA
+
+
+def list_scenarios(
+    db_path: Path | None = None, track: str | None = None
+) -> list[dict[str, Any]]:
     bootstrap(db_path)
     with connect(db_path) as conn:
         rows = conn.execute(
@@ -441,6 +458,8 @@ def list_scenarios(db_path: Path | None = None) -> list[dict[str, Any]]:
         scenarios = []
         for row in rows:
             scenario = json.loads(row["scenario_json"])
+            if track and scenario_track(scenario) != track:
+                continue
             scenarios.append(
                 {
                     "id": scenario["scenario_id"],
@@ -460,6 +479,12 @@ def list_scenarios(db_path: Path | None = None) -> list[dict[str, Any]]:
                     "avoid": scenario.get("avoid", []),
                 }
             )
+        # 講義の回は id（lec01…lec13）順にする。題名順だと「第10回」が
+        # 「第1回」より前に来て、学生が自分の回を探しにくい。
+        # 競技のシナリオは題名順のまま。
+        scenarios.sort(
+            key=lambda item: (item["id"] if item["requires_student"] else item["title"])
+        )
         return scenarios
 
 
@@ -1487,6 +1512,30 @@ def normalize_student(
     if len(sid) > 32 or len(name) > 64:
         raise ValidationError("学籍番号または氏名が長すぎます")
     return sid, name
+
+
+def fix_lecture_request(conn: sqlite3.Connection, body: dict[str, Any]) -> dict[str, Any]:
+    """講義の回では、モデルと難易度を教員の設定に固定する。
+
+    画面では隠しているが、隠すだけではリクエストを作れば通ってしまう。
+    学生ごとにモデルが違うと、所見も採点も条件が揃わない。成績の参考資料に
+    するものなので、ここは学生に決めさせない。
+
+    競技として使う既存のシナリオでは、いままでどおり指定できる。
+    """
+    scenario_id = body.get("scenario_id") or resolve_default_scenario_id(conn)
+    try:
+        scenario = get_scenario(conn, scenario_id)
+    except ValueError:
+        return body
+    if scenario_track(scenario) != TRACK_LECTURE:
+        return body
+    fixed = dict(body)
+    for key in ("provider", "model", "openai_api_key"):
+        fixed.pop(key, None)
+    fixed["mode"] = "practice"
+    fixed["difficulty"] = "normal"
+    return fixed
 
 
 def start_session(
@@ -2621,9 +2670,13 @@ class ArenaHandler(BaseHTTPRequestHandler):
             elif path == "/api/settings":
                 self.send_json(public_settings(self.database_path))
             elif path == "/api/scenarios":
+                query = parse_qs(parsed.query)
+                track = (query.get("track") or [None])[0]
+                if track not in (None, TRACK_LECTURE, TRACK_ARENA):
+                    raise ValidationError(f"unknown track: {track}")
                 self.send_json(
                     {
-                        "scenarios": list_scenarios(self.database_path),
+                        "scenarios": list_scenarios(self.database_path, track),
                         "categories": load_categories(),
                         "default_scenario_id": public_default_scenario_id(
                             self.database_path
@@ -2644,7 +2697,7 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 )
             elif path.startswith("/api/sessions/"):
                 self.handle_session_get(path, parse_qs(parsed.query))
-            elif path in ("/", "/teacher") or path.startswith("/static/"):
+            elif path in ("/", "/teacher", "/lecture") or path.startswith("/static/"):
                 self.serve_static(path)
             else:
                 self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
@@ -2666,6 +2719,8 @@ class ArenaHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/sessions":
                 body = self.read_json()
+                with connect(self.database_path) as conn:
+                    body = fix_lecture_request(conn, body)
                 test_payload, test_status = test_llm_connection(
                     body, db_path=self.database_path
                 )
@@ -2764,6 +2819,10 @@ class ArenaHandler(BaseHTTPRequestHandler):
             target = STATIC_DIR / "index.html"
         elif path == "/teacher":
             target = STATIC_DIR / "teacher.html"
+        elif path == "/lecture":
+            # 画面は同じものを使い、入口で扱いを切り換える。
+            # 別ファイルにすると同じ改修を2箇所に当てることになる。
+            target = STATIC_DIR / "index.html"
         else:
             target = ROOT / path.lstrip("/")
         resolved = target.resolve()

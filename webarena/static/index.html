@@ -5,6 +5,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Cyber Social Implementation Arena</title>
     <link rel="stylesheet" href="/static/styles.css" />
+    <script>
+      // 入口の種類を、描画が始まる前に決める。あとから JS で隠すと
+      // 学生の画面に設定欄が一瞬見えてしまう。
+      document.documentElement.dataset.track =
+        location.pathname === "/lecture" ? "lecture" : "arena";
+    </script>
   </head>
   <body>
     <div class="shell">
@@ -16,22 +22,22 @@
             <span></span>
           </div>
           <div>
-            <p class="eyebrow">Cyber Social Implementation Arena</p>
-            <h1>サイバー社会実装力チャレンジ</h1>
+            <p class="eyebrow" id="brandEyebrow">Cyber Social Implementation Arena</p>
+            <h1 id="brandTitle">サイバー社会実装力チャレンジ</h1>
           </div>
         </div>
 
-        <section class="control-group">
+        <section class="control-group arena-only">
           <label for="categorySelect">カテゴリ</label>
           <select id="categorySelect"></select>
         </section>
 
         <section class="control-group">
-          <label for="scenarioSelect">シナリオ</label>
+          <label for="scenarioSelect" id="scenarioSelectLabel">シナリオ</label>
           <select id="scenarioSelect"></select>
         </section>
 
-        <section class="control-grid">
+        <section class="control-grid arena-only">
           <label>
             <span>モード</span>
             <select id="modeSelect">
@@ -50,7 +56,7 @@
           </label>
         </section>
 
-        <section class="model-settings">
+        <section class="model-settings arena-only">
           <label>
             <span>LLM</span>
             <select id="providerSelect">

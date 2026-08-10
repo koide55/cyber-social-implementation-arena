@@ -1022,6 +1022,69 @@ class GenerationLimitTests(unittest.TestCase):
         )
 
 
+class EntryTrackTests(unittest.TestCase):
+    """入口を分ける。学生と競技の利用者が互いのものを見ない。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "arena.sqlite3"
+        self.addCleanup(self.tmp.cleanup)
+        server.bootstrap(self.db)
+
+    def test_each_entrance_shows_only_its_own(self):
+        lecture = server.list_scenarios(self.db, server.TRACK_LECTURE)
+        arena = server.list_scenarios(self.db, server.TRACK_ARENA)
+        both = server.list_scenarios(self.db)
+        self.assertTrue(lecture and arena)
+        self.assertTrue(all(x["requires_student"] for x in lecture))
+        self.assertTrue(all(not x["requires_student"] for x in arena))
+        self.assertEqual(len(both), len(lecture) + len(arena))
+
+    def test_lectures_are_ordered_by_number(self):
+        """題名順だと「第10回」が「第1回」より前に来る。"""
+        ids = [x["id"] for x in server.list_scenarios(self.db, server.TRACK_LECTURE)]
+        self.assertEqual(ids, sorted(ids))
+        self.assertTrue(ids[0].startswith("lec01"), ids[0])
+        self.assertTrue(ids[-1].startswith("lec13"), ids[-1])
+
+    def test_arena_scenarios_stay_in_title_order(self):
+        titles = [x["title"] for x in server.list_scenarios(self.db, server.TRACK_ARENA)]
+        self.assertEqual(titles, sorted(titles))
+
+    def test_a_lecture_session_ignores_a_model_the_student_asked_for(self):
+        """画面で隠すだけでは、リクエストを作れば通ってしまう。
+
+        学生ごとにモデルが違うと、所見も採点も条件が揃わない。
+        """
+        with server.connect(self.db) as conn:
+            fixed = server.fix_lecture_request(conn, {
+                "scenario_id": "lec01_computation_comprehension",
+                "provider": "openai", "model": "gpt-4o",
+                "openai_api_key": "sk-student-key",
+                "mode": "tournament", "difficulty": "hard",
+                "student_id": "2S0001",
+            })
+        self.assertNotIn("provider", fixed)
+        self.assertNotIn("model", fixed)
+        self.assertNotIn("openai_api_key", fixed)
+        self.assertEqual(fixed["mode"], "practice")
+        self.assertEqual(fixed["difficulty"], "normal")
+        # 学生の同定はそのまま通す
+        self.assertEqual(fixed["student_id"], "2S0001")
+
+    def test_an_arena_session_still_chooses_its_own_model(self):
+        with server.connect(self.db) as conn:
+            body = {"scenario_id": "practice_ai_interview_minimal",
+                    "provider": "openai", "model": "gpt-4o",
+                    "mode": "tournament", "difficulty": "hard"}
+            self.assertEqual(server.fix_lecture_request(conn, body), body)
+
+    def test_an_unknown_scenario_is_left_to_the_normal_path(self):
+        with server.connect(self.db) as conn:
+            body = {"scenario_id": "does-not-exist", "provider": "openai"}
+            self.assertEqual(server.fix_lecture_request(conn, body), body)
+
+
 class StudentFacingScoreTests(unittest.TestCase):
     """講義の理解度確認では、学生に点数を見せない。"""
 

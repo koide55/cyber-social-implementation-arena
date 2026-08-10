@@ -12,6 +12,9 @@ const ALL_CATEGORIES = "all";
 
 const els = {
   categorySelect: document.querySelector("#categorySelect"),
+  brandEyebrow: document.querySelector("#brandEyebrow"),
+  brandTitle: document.querySelector("#brandTitle"),
+  scenarioSelectLabel: document.querySelector("#scenarioSelectLabel"),
   scenarioSelect: document.querySelector("#scenarioSelect"),
   modeSelect: document.querySelector("#modeSelect"),
   difficultySelect: document.querySelector("#difficultySelect"),
@@ -76,6 +79,10 @@ const rubricMax = {
 
 // 締切前は順番待ちが深くなり、サーバが 503 を返すことがある。
 // 学生に押し直させると、そこで諦める人が出る。自動で待って出し直す。
+// 入口の種類。html 側で描画前に決めてある。
+const TRACK = document.documentElement.dataset.track === "lecture" ? "lecture" : "arena";
+const IS_LECTURE = TRACK === "lecture";
+
 const QUEUE_RETRY_LIMIT = 5;
 const QUEUE_RETRY_SECONDS = 20;
 
@@ -484,14 +491,25 @@ function renderSelectedScenario(scenario) {
   });
 }
 
+function applyTrackLabels() {
+  if (!IS_LECTURE) return;
+  document.title = "理解度確認";
+  els.brandEyebrow.textContent = "コンピュータシステム通論";
+  els.brandTitle.textContent = "理解度確認";
+  els.scenarioSelectLabel.textContent = "回";
+}
+
 async function loadScenarios() {
-  const data = await fetchJson("/api/scenarios");
+  // 入口ごとに絞る。混ざっていると、学生は13回ぶんから自分の回を探し、
+  // 競技の利用者は関係のない講義シナリオを13本見ることになる。
+  const data = await fetchJson(`/api/scenarios?track=${TRACK}`);
   state.scenarios = data.scenarios;
   state.categories = data.categories || [];
 
-  const defaultScenario =
-    state.scenarios.find((scenario) => scenario.id === data.default_scenario_id) ||
-    state.scenarios[0];
+  const defaultScenario = IS_LECTURE
+    ? state.scenarios[0]
+    : state.scenarios.find((scenario) => scenario.id === data.default_scenario_id) ||
+      state.scenarios[0];
 
   populateCategorySelect();
   const defaultCategory = defaultScenario ? defaultScenario.category : ALL_CATEGORIES;
@@ -511,7 +529,7 @@ async function loadScenarios() {
 async function startSession() {
   setBusy(true);
   try {
-    if (els.apiKeyInput.value.trim()) {
+    if (!IS_LECTURE && els.apiKeyInput.value.trim()) {
       await saveSettings({ quiet: true });
     }
     els.settingsStatus.textContent = "開始前接続テスト中";
@@ -519,12 +537,18 @@ async function startSession() {
       method: "POST",
       body: JSON.stringify({
         scenario_id: els.scenarioSelect.value,
-        mode: els.modeSelect.value,
-        difficulty: els.difficultySelect.value,
-        provider: els.providerSelect.value,
-        model: activeModelValue(),
         student_id: els.studentIdInput.value,
         student_name: els.studentNameInput.value,
+        // 講義の回はモデルも難易度も教員の設定に固定する。
+        // サーバ側でも落としてあるので、ここは画面の都合。
+        ...(IS_LECTURE
+          ? {}
+          : {
+              mode: els.modeSelect.value,
+              difficulty: els.difficultySelect.value,
+              provider: els.providerSelect.value,
+              model: activeModelValue(),
+            }),
       }),
     });
     applyPayload(payload);
@@ -608,6 +632,7 @@ els.scenarioSelect.addEventListener("change", () => {
   renderSelectedScenario(selected);
 });
 
+applyTrackLabels();
 Promise.all([loadScenarios(), loadSettings()]).catch((error) => {
   appendSystemMessage(error.message);
 });
