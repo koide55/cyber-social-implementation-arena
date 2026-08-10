@@ -1475,6 +1475,136 @@ def pick_best_phrases(answers: list[str]) -> list[str]:
     return candidates[:3]
 
 
+# --- 教員向けの一覧 -------------------------------------------------
+# 100人ぶんの自由記述を毎週すべて読むのは現実的でないため、
+# 機械で読める形に整えて、目を通すべきものを浮かせる。
+# ここで出すのは判断の材料であって、成績ではない。
+
+GRADE_A_RATIO = 0.8
+GRADE_B_RATIO = 0.5
+
+
+def grade_band(score: int, maximum: int) -> str:
+    """得点を A / B / C の帯に均す。
+
+    arena の採点は数値を返すが、教員に見せるのは帯と根拠だけにする。
+    数値をそのまま見せると、それが成績に見えてしまうため。
+    """
+    if maximum <= 0:
+        return "C"
+    ratio = score / maximum
+    if ratio >= GRADE_A_RATIO:
+        return "A"
+    if ratio >= GRADE_B_RATIO:
+        return "B"
+    return "C"
+
+
+def session_flags(
+    scenario: dict[str, Any],
+    session: dict[str, Any],
+    answers: list[str],
+    grades: dict[str, str],
+    elapsed: float | None,
+    guardrail_hits: int,
+) -> list[str]:
+    """教員が必ず目を通すべきものを浮かせる。
+
+    これは不正の判定ではない。「機械では判断しきれないので人が見る」という印である。
+    """
+    flags: list[str] = []
+    text = "".join(answers)
+    n = len(text)
+    if session.get("status") != RESULT:
+        flags.append("未完了")
+    if answers and n < 300:
+        flags.append(f"回答が短い（{n}字）")
+    if n > 4000:
+        flags.append(f"回答が長い（{n}字）")
+    if elapsed is not None and answers and elapsed < 180:
+        flags.append(f"所要時間が短い（{int(elapsed // 60)}分）")
+    terms = scenario.get("must_cover", [])
+    if terms and answers:
+        hit = sum(1 for t in terms if t in text)
+        if hit < max(2, len(terms) // 3):
+            flags.append(f"講義固有語が少ない（{hit}/{len(terms)}）")
+    values = set(grades.values())
+    if "A" in values and "C" in values:
+        flags.append("観点により評価が割れている")
+    if guardrail_hits:
+        flags.append(f"ガードレール抵触 {guardrail_hits}件")
+    return flags
+
+
+def teacher_sessions(
+    scenario_id: str | None = None,
+    *,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    bootstrap(db_path)
+    with connect(db_path) as conn:
+        if scenario_id:
+            rows = conn.execute(
+                "SELECT * FROM sessions WHERE scenario_id = ? ORDER BY started_at DESC",
+                (scenario_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM sessions ORDER BY started_at DESC"
+            ).fetchall()
+
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            session = dict(row)
+            scenario = get_scenario(conn, session["scenario_id"])
+            turns = get_turns(conn, session["id"])
+            answers = [t["content"] for t in turns if t["speaker"] == "player"]
+            guardrail_hits = sum(
+                1 for t in turns if t["speaker"] == "player_rejected"
+            )
+            score = get_score(conn, session["id"])
+            grades: dict[str, str] = {}
+            if score:
+                for item in scenario["rubric"]["items"]:
+                    key = item["key"]
+                    if key in score:
+                        grades[key] = grade_band(int(score[key]), int(item["max"]))
+            elapsed = elapsed_seconds(session)
+            items.append(
+                {
+                    "session_id": session["id"],
+                    "student_id": session.get("student_id", ""),
+                    "student_name": session.get("student_name", ""),
+                    "scenario_id": session["scenario_id"],
+                    "scenario_title": scenario["title"],
+                    "status": session["status"],
+                    "started_at": session["started_at"],
+                    "finished_at": session.get("finished_at"),
+                    "elapsed_seconds": elapsed,
+                    "answer_chars": len("".join(answers)),
+                    "answer_count": len(answers),
+                    "grades": grades,
+                    "flags": session_flags(
+                        scenario, session, answers, grades, elapsed, guardrail_hits
+                    ),
+                }
+            )
+        return {"sessions": items, "count": len(items)}
+
+
+def elapsed_seconds(session: dict[str, Any]) -> float | None:
+    started = session.get("started_at")
+    finished = session.get("finished_at")
+    if not started or not finished:
+        return None
+    try:
+        t0 = datetime.fromisoformat(started.replace("Z", "+00:00"))
+        t1 = datetime.fromisoformat(finished.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return max(0.0, (t1 - t0).total_seconds())
+
+
 def get_score(conn: sqlite3.Connection, session_id: str) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM scores WHERE session_id = ?", (session_id,)).fetchone()
     if row is None:
@@ -1644,9 +1774,15 @@ class ArenaHandler(BaseHTTPRequestHandler):
                         ),
                     }
                 )
+            elif path == "/api/teacher/sessions":
+                query = parse_qs(parsed.query)
+                scenario_id = (query.get("scenario_id") or [None])[0]
+                self.send_json(
+                    teacher_sessions(scenario_id, db_path=self.database_path)
+                )
             elif path.startswith("/api/sessions/"):
                 self.handle_session_get(path, parse_qs(parsed.query))
-            elif path == "/" or path.startswith("/static/"):
+            elif path in ("/", "/teacher") or path.startswith("/static/"):
                 self.serve_static(path)
             else:
                 self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
@@ -1754,7 +1890,12 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
 
     def serve_static(self, path: str) -> None:
-        target = STATIC_DIR / "index.html" if path == "/" else ROOT / path.lstrip("/")
+        if path == "/":
+            target = STATIC_DIR / "index.html"
+        elif path == "/teacher":
+            target = STATIC_DIR / "teacher.html"
+        else:
+            target = ROOT / path.lstrip("/")
         resolved = target.resolve()
         if not resolved.is_relative_to(STATIC_DIR) or not resolved.exists():
             self.send_error_json(HTTPStatus.NOT_FOUND, "not found")

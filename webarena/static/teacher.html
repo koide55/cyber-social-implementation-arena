@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>理解度確認 一覧</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="/static/teacher.css" />
+  </head>
+  <body class="teacher-body">
+    <header class="teacher-header">
+      <h1>理解度確認 一覧</h1>
+      <div class="teacher-controls">
+        <label>
+          <span>回</span>
+          <select id="scenarioFilter">
+            <option value="">すべて</option>
+          </select>
+        </label>
+        <label class="checkbox">
+          <input type="checkbox" id="onlyFlagged" />
+          <span>要確認だけ</span>
+        </label>
+        <button id="reloadButton" type="button">再読み込み</button>
+        <p id="summary" class="teacher-summary"></p>
+      </div>
+    </header>
+
+    <p class="teacher-note">
+      ここに出るのは判断の材料であり、成績ではありません。
+      A / B / C は機械が付けた帯で、成績は教員が判断します。
+      「要確認」は不正の判定ではなく、機械では判断しきれないという印です。
+    </p>
+
+    <main>
+      <table class="teacher-table">
+        <thead>
+          <tr>
+            <th>学籍番号</th>
+            <th>氏名</th>
+            <th>回</th>
+            <th class="num">提出</th>
+            <th class="num">所要</th>
+            <th class="num">字数</th>
+            <th>観点</th>
+            <th>要確認</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p id="empty" class="teacher-empty" hidden>該当する回答がありません。</p>
+    </main>
+
+    <script src="/static/teacher.js"></script>
+  </body>
+</html>

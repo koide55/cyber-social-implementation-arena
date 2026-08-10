@@ -1,0 +1,151 @@
+/* 教員用の一覧。100人ぶんを1画面で見るための最小限の体裁 */
+.teacher-body {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 1.5rem 1.25rem 3rem;
+}
+
+.teacher-header h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1.4rem;
+}
+
+.teacher-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: center;
+  margin-bottom: 0.75rem;
+}
+
+.teacher-controls label {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  font-size: 0.85rem;
+}
+
+.teacher-controls label.checkbox {
+  gap: 0.3rem;
+}
+
+.teacher-summary {
+  margin: 0;
+  margin-left: auto;
+  font-size: 0.85rem;
+  color: #5f6672;
+}
+
+.teacher-note {
+  margin: 0 0 1.25rem;
+  padding: 0.7rem 0.9rem;
+  border-left: 3px solid #0b5cad;
+  background: #eef1f5;
+  font-size: 0.82rem;
+  line-height: 1.7;
+  color: #16191d;
+}
+
+.teacher-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.teacher-table th,
+.teacher-table td {
+  padding: 0.5rem 0.6rem;
+  border-bottom: 1px solid #dde4ec;
+  text-align: left;
+  vertical-align: top;
+}
+
+.teacher-table th {
+  position: sticky;
+  top: 0;
+  background: #eef1f5;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.teacher-table td.num,
+.teacher-table th.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.teacher-table tbody tr {
+  cursor: pointer;
+}
+
+.teacher-table tbody tr:hover {
+  background: #f5f7fa;
+}
+
+/* 目を通すべき行は、色ではなく左の太線で示す（印刷や色覚差でも残る） */
+.teacher-table tbody tr.needs-review td:first-child {
+  border-left: 4px solid #0b5cad;
+  padding-left: 0.4rem;
+}
+
+.grade-chips {
+  display: flex;
+  gap: 0.2rem;
+  flex-wrap: wrap;
+}
+
+.chip {
+  display: inline-flex;
+  width: 1.35rem;
+  height: 1.35rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  border: 1px solid #dde4ec;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.chip-A {
+  background: #d9e6f4;
+  border-color: #0b5cad;
+  color: #0b5cad;
+}
+
+.chip-B {
+  background: #eef1f5;
+  color: #5f6672;
+}
+
+/* C は塗りではなく下線で示す。塗り分けだけだと白黒印刷で消える */
+.chip-C {
+  background: #ffffff;
+  color: #16191d;
+  border-bottom-width: 3px;
+  border-bottom-color: #16191d;
+}
+
+.flag-list {
+  display: flex;
+  gap: 0.3rem;
+  flex-wrap: wrap;
+}
+
+.flag {
+  padding: 0.1rem 0.4rem;
+  border: 1px solid #0b5cad;
+  border-radius: 3px;
+  font-size: 0.72rem;
+  color: #0b5cad;
+  white-space: nowrap;
+}
+
+.flag-none {
+  color: #9aa3b0;
+}
+
+.teacher-empty {
+  margin-top: 2rem;
+  text-align: center;
+  color: #5f6672;
+}

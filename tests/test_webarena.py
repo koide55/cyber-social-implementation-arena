@@ -585,3 +585,87 @@ class StudentIdentificationTests(unittest.TestCase):
     def test_validation_error_is_distinct_from_not_found(self):
         """入力の不備は 400、存在しない資源は 404 に分けられること。"""
         self.assertTrue(issubclass(server.ValidationError, ValueError))
+
+
+class TeacherViewTests(unittest.TestCase):
+    """100人ぶんを毎週読むのは現実的でないので、機械で目を通すべきものを浮かせる。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "arena.sqlite3"
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_grade_band_maps_score_to_letter(self):
+        self.assertEqual(server.grade_band(20, 20), "A")
+        self.assertEqual(server.grade_band(16, 20), "A")
+        self.assertEqual(server.grade_band(15, 20), "B")
+        self.assertEqual(server.grade_band(10, 20), "B")
+        self.assertEqual(server.grade_band(9, 20), "C")
+        self.assertEqual(server.grade_band(0, 0), "C")
+
+    def test_flags_catch_short_and_split_and_unfinished(self):
+        scenario = {"must_cover": ["チューリング", "停止問題", "決定不能"]}
+        session = {"status": server.QUESTIONING}
+        flags = server.session_flags(
+            scenario, session, ["短い"], {"a": "A", "b": "C"}, 60.0, 0
+        )
+        self.assertIn("未完了", flags)
+        self.assertTrue(any("回答が短い" in f for f in flags))
+        self.assertTrue(any("所要時間が短い" in f for f in flags))
+        self.assertTrue(any("講義固有語が少ない" in f for f in flags))
+        self.assertIn("観点により評価が割れている", flags)
+
+    def test_flags_stay_quiet_for_a_solid_answer(self):
+        scenario = {"must_cover": ["チューリング", "停止問題", "決定不能"]}
+        session = {"status": server.RESULT}
+        answers = ["チューリングマシンと停止問題について決定不能性を説明する。" * 12]
+        flags = server.session_flags(
+            scenario, session, answers, {"a": "A", "b": "B"}, 1200.0, 0
+        )
+        self.assertEqual(flags, [])
+
+    def test_guardrail_hits_are_flagged(self):
+        scenario = {"must_cover": []}
+        session = {"status": server.RESULT}
+        flags = server.session_flags(scenario, session, ["x" * 400], {}, 900.0, 2)
+        self.assertIn("ガードレール抵触 2件", flags)
+
+    def test_teacher_listing_includes_student_and_flags(self):
+        server.start_session(
+            "practice_ai_interview_minimal",
+            student_id="2S1234",
+            student_name="九大 太郎",
+            db_path=self.db,
+            adapter=FakeAdapter(),
+        )
+        payload = server.teacher_sessions(db_path=self.db)
+        self.assertEqual(payload["count"], 1)
+        row = payload["sessions"][0]
+        self.assertEqual(row["student_id"], "2S1234")
+        self.assertEqual(row["student_name"], "九大 太郎")
+        self.assertEqual(row["scenario_id"], "practice_ai_interview_minimal")
+        self.assertIn("未完了", row["flags"])
+        self.assertIn("grades", row)
+
+    def test_teacher_listing_filters_by_scenario(self):
+        server.start_session(
+            "practice_ai_interview_minimal", db_path=self.db, adapter=FakeAdapter()
+        )
+        hit = server.teacher_sessions(
+            "practice_ai_interview_minimal", db_path=self.db
+        )
+        miss = server.teacher_sessions("ai_media_interview_basic", db_path=self.db)
+        self.assertEqual(hit["count"], 1)
+        self.assertEqual(miss["count"], 0)
+
+    def test_elapsed_seconds_needs_both_ends(self):
+        self.assertIsNone(server.elapsed_seconds({"started_at": "2026-01-01T00:00:00Z"}))
+        self.assertEqual(
+            server.elapsed_seconds(
+                {
+                    "started_at": "2026-01-01T00:00:00Z",
+                    "finished_at": "2026-01-01T00:20:00Z",
+                }
+            ),
+            1200.0,
+        )
