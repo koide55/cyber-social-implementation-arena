@@ -1275,6 +1275,79 @@ class ObservationJobTests(unittest.TestCase):
             self.assertIsNone(server.claim_observation_job(conn))
         self.assertEqual(server.queue_status(self.db)["observations"]["failed"], 1)
 
+    def test_waiting_for_a_turn_is_not_counted_as_a_failure(self):
+        """混んでいて順番が来なかっただけで所見を見捨てない。
+
+        学生を優先する以上、後回しの推論が通らない時間があるのは正しい。
+        これを失敗として数えていたため、3回で永久に失うところだった。
+        """
+        self._session("j6")
+        with server.connect(self.db) as conn:
+            conn.execute(
+                "INSERT INTO turns (session_id, turn_index, question_index,"
+                " speaker, content, created_at) VALUES"
+                " ('j6',0,0,'interviewer','問','t'),"
+                " ('j6',1,0,'player','テープとヘッドがあります。','t')"
+            )
+            server.enqueue_observations(conn, "j6")
+            conn.commit()
+
+        class BusyAdapter(ObservationAdapter):
+            def chat(self, messages, **kwargs):
+                raise server.QueueFullError("いま混んでいます")
+
+        for _ in range(server.OBSERVATION_MAX_ATTEMPTS + 2):
+            self.assertEqual(
+                server.drain_observation_jobs(
+                    db_path=self.db, adapter=BusyAdapter(), limit=1
+                ),
+                1,
+                "順番待ちで見捨てられている",
+            )
+        counts = server.queue_status(self.db)["observations"]
+        self.assertEqual(counts["failed"], 0)
+        self.assertEqual(counts["pending"], 1)
+
+        # 空いたら拾える
+        adapter = ObservationAdapter()
+        self.assertEqual(
+            server.drain_observation_jobs(db_path=self.db, adapter=adapter, limit=1), 1
+        )
+        self.assertEqual(server.queue_status(self.db)["observations"]["done"], 1)
+        self.assertTrue(adapter.observe_calls)
+
+    def test_background_work_can_wait_much_longer_than_a_student(self):
+        queue = server.InferenceQueue(limit=1, max_wait=0.2, max_depth=50)
+        self.assertGreater(queue.background_max_wait, queue.max_wait)
+        gate = threading.Event()
+        holder = threading.Thread(target=queue.run, args=(lambda slot: gate.wait(3.0),))
+        holder.start()
+        time.sleep(0.1)
+        # 学生は 0.2 秒で諦める
+        with self.assertRaises(server.QueueFullError):
+            queue.acquire(server.INTERACTIVE)
+        # 後回しはまだ待っている
+        waited = []
+        background = threading.Thread(
+            target=lambda: waited.append(queue.run(lambda slot: "ok", server.BACKGROUND))
+        )
+        background.start()
+        time.sleep(0.4)
+        self.assertEqual(waited, [])
+        gate.set()
+        holder.join(3.0)
+        background.join(3.0)
+        self.assertEqual(waited, ["ok"])
+
+    def test_student_and_background_waits_are_reported_apart(self):
+        queue = server.InferenceQueue(limit=1, max_wait=5.0, max_depth=50)
+        queue.run(lambda slot: None, server.INTERACTIVE)
+        queue.run(lambda slot: None, server.BACKGROUND)
+        stats = queue.stats()
+        for key in ("mean_wait_seconds", "max_wait_seconds",
+                    "background_mean_wait_seconds", "background_max_wait_seconds"):
+            self.assertIn(key, stats)
+
     def test_jobs_left_running_by_a_restart_are_requeued(self):
         self._session("j3")
         with server.connect(self.db) as conn:

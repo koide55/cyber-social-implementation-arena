@@ -677,6 +677,13 @@ class InferenceQueue:
         self.max_wait = max_wait if max_wait is not None else env_float(
             "CYBER_ARENA_QUEUE_MAX_WAIT", 600.0, 1.0
         )
+        # 後回しの推論は、誰も画面の前で待っていない。学生を優先する以上、
+        # 混んでいるあいだは通らないのが正しいので、長く待てるようにする。
+        # 学生と同じ600秒にしていたため、12人の実測で最長498.8秒に達し、
+        # 25人なら超えて所見が捨てられるところだった。
+        self.background_max_wait = env_float(
+            "CYBER_ARENA_BACKGROUND_MAX_WAIT", 3600.0, 1.0
+        )
         self.max_depth = max_depth if max_depth is not None else env_int(
             "CYBER_ARENA_QUEUE_MAX_DEPTH", 64, 1
         )
@@ -691,8 +698,9 @@ class InferenceQueue:
         self._waiting = 0
         self._admitted = 0
         self._rejected = 0
-        self._wait_total = 0.0
-        self._wait_max = 0.0
+        self._wait_total = {"interactive": 0.0, "background": 0.0}
+        self._wait_count = {"interactive": 0, "background": 0}
+        self._wait_max = {"interactive": 0.0, "background": 0.0}
 
     def acquire(self, priority: int = INTERACTIVE) -> int:
         """自分の順番が来るまで待つ。使ってよい枠の番号を返す。
@@ -714,7 +722,10 @@ class InferenceQueue:
             heapq.heappush(self._waiters, key)
             self._waiting += 1
             started = time.monotonic()
-            deadline = started + self.max_wait
+            limit = (
+                self.background_max_wait if priority >= BACKGROUND else self.max_wait
+            )
+            deadline = started + limit
             while True:
                 if self._waiters[0] == key and self._free_slots:
                     waited = time.monotonic() - started
@@ -723,8 +734,12 @@ class InferenceQueue:
                     self._waiting -= 1
                     self._running += 1
                     self._admitted += 1
-                    self._wait_total += waited
-                    self._wait_max = max(self._wait_max, waited)
+                    # 学生の待ちと後回しの待ちを混ぜない。混ぜると
+                    # 「学生がどれだけ待つか」が読めなくなる。
+                    bucket = "background" if priority >= BACKGROUND else "interactive"
+                    self._wait_total[bucket] += waited
+                    self._wait_count[bucket] += 1
+                    self._wait_max[bucket] = max(self._wait_max[bucket], waited)
                     self._cond.notify_all()
                     return slot
                 remaining = deadline - time.monotonic()
@@ -735,7 +750,7 @@ class InferenceQueue:
                     self._rejected += 1
                     self._cond.notify_all()
                     raise QueueFullError(
-                        f"{self.max_wait:.0f}秒待っても順番が来ませんでした。"
+                        f"{limit:.0f}秒待っても順番が来ませんでした。"
                         "しばらく待ってから、もう一度送ってください。"
                     )
                 self._cond.wait(remaining)
@@ -755,15 +770,24 @@ class InferenceQueue:
 
     def stats(self) -> dict[str, Any]:
         with self._cond:
-            mean = self._wait_total / self._admitted if self._admitted else 0.0
+            def mean(bucket: str) -> float:
+                count = self._wait_count[bucket]
+                return self._wait_total[bucket] / count if count else 0.0
+
             return {
                 "limit": self.limit,
                 "running": self._running,
                 "waiting": self._waiting,
                 "admitted": self._admitted,
                 "rejected": self._rejected,
-                "mean_wait_seconds": round(mean, 1),
-                "max_wait_seconds": round(self._wait_max, 1),
+                # 学生が待つ時間。締切の設計に使うのはこちら
+                "mean_wait_seconds": round(mean("interactive"), 1),
+                "max_wait_seconds": round(self._wait_max["interactive"], 1),
+                # 後回しの待ち。長くても誰も困らない
+                "background_mean_wait_seconds": round(mean("background"), 1),
+                "background_max_wait_seconds": round(
+                    self._wait_max["background"], 1
+                ),
             }
 
 
@@ -2264,6 +2288,20 @@ def claim_observation_job(conn: sqlite3.Connection) -> str | None:
     return session_id if changed else None
 
 
+def requeue_observation_job(conn: sqlite3.Connection, session_id: str) -> None:
+    """順番が来なかっただけなので、失敗に数えずに積み直す。
+
+    混んでいるあいだ後回しの推論が通らないのは設計どおりである。
+    これを失敗として数えていたため、3回で見捨てて所見を永久に失っていた。
+    """
+    conn.execute(
+        "UPDATE observation_jobs SET status = 'pending',"
+        " attempts = MAX(attempts - 1, 0), updated_at = ? WHERE session_id = ?",
+        (utc_now(), session_id),
+    )
+    conn.commit()
+
+
 def finish_observation_job(
     conn: sqlite3.Connection, session_id: str, error: str = ""
 ) -> None:
@@ -2289,7 +2327,8 @@ def run_observation_job(
     *,
     db_path: Path | None = None,
     adapter: ChatAdapter | None = None,
-) -> bool:
+) -> str:
+    """1件ぶんの所見を作る。"done" / "failed" / "busy" を返す。"""
     with connect(db_path) as conn:
         try:
             session = get_session(conn, session_id)
@@ -2306,11 +2345,15 @@ def run_observation_job(
             generate_observations(
                 conn, session_id, scenario, get_turns(conn, session_id), use
             )
+        except QueueFullError:
+            # 混んでいて順番が来なかっただけ。空いたらまた拾う。
+            requeue_observation_job(conn, session_id)
+            return "busy"
         except Exception as exc:  # noqa: BLE001
             finish_observation_job(conn, session_id, f"{type(exc).__name__}: {exc}")
-            return False
+            return "failed"
         finish_observation_job(conn, session_id)
-        return True
+        return "done"
 
 
 def drain_observation_jobs(
@@ -2326,8 +2369,12 @@ def drain_observation_jobs(
             session_id = claim_observation_job(conn)
         if session_id is None:
             break
-        run_observation_job(session_id, db_path=db_path, adapter=adapter)
+        outcome = run_observation_job(session_id, db_path=db_path, adapter=adapter)
         handled += 1
+        if outcome == "busy":
+            # 積み直したものをすぐ拾い直すと、混んでいるあいだ空回りする。
+            # 一度戻って、次の見回りに任せる。
+            break
     return handled
 
 
@@ -2746,7 +2793,9 @@ def main() -> None:
     )
     print(
         f"Inference queue: {queue.limit} concurrent, "
-        f"max wait {queue.max_wait:.0f}s, max depth {queue.max_depth}; "
+        f"student max wait {queue.max_wait:.0f}s, "
+        f"background max wait {queue.background_max_wait:.0f}s, "
+        f"max depth {queue.max_depth}; "
         f"{len(workers)} observation worker(s).",
         flush=True,
     )
