@@ -373,6 +373,17 @@ python3 tools/crunch.py --base http://127.0.0.1:8000 --students 6
 講義のシナリオ自体はこのリポジトリでは管理しない。
 講義資料側（CompOutline）で作り、`assessment/tools/install.sh` で配置する。
 
+## デプロイ
+
+GPU の載った計算機に運んで動かす手順は [docs/deploy.md](docs/deploy.md)。
+梱包から動作確認まで、設定を1つ間違えると性能が桁で変わる箇所を含めて書いてある。
+
+```bash
+tools/pack.sh                                    # 手元で梱包
+scp /tmp/arena.tgz 研究室:/tmp/                   # 転送
+tools/serve-lecture.sh --gpus 2 --port 8000      # 相手側で起動（確認つき）
+```
+
 ## API
 
 - `GET /api/settings`
