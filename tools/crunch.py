@@ -118,14 +118,21 @@ def main():
     print(f"\n学生 {args.students}人が同時に受験（全体 {wall:.0f}秒）\n")
     fallback = 0
     refused = 0
+    broken = 0
     for index, status, message, elapsed, source in sorted(results):
         mark = ""
         if source == "deterministic_fallback":
             fallback += 1
             mark = "  ← 採点が代替値（LLM に届いていない）"
-        if status == 503:
+        elif status == 503:
             refused += 1
             mark = "  ← 順番待ちで断られた"
+        elif status == 502:
+            broken += 1
+            mark = "  ← 推論に届いていない（モデル名か口の設定）"
+        elif status != 200:
+            broken += 1
+            mark = "  ← 通っていない"
         print(f"  学生{index:<3} HTTP {status:<4} {elapsed:6.1f}秒  {message}{mark}")
 
     stats = queue_stats(args.base)
@@ -144,14 +151,21 @@ def main():
         )
 
     print()
+    if broken:
+        # 設定が通っていないだけで、負荷の測定になっていない。
+        # ここを「異常なし」と出していたので直した。
+        print(f"  ✗ {broken}人が受験できていない。負荷は測れていない。")
+        print("     推論の口とモデル名を確かめること:")
+        print("       curl -s http://127.0.0.1:11434/api/tags | python3 -m json.tool")
+        print(f"       curl -s {args.base}/api/settings | python3 -m json.tool")
     if fallback:
         print(f"  ✗ {fallback}人が代替値で採点された。並列数か制限時間を見直すこと。")
     if refused:
         print(f"  △ {refused}人が断られた。画面は自動で出し直すが、深すぎないか確かめること。")
-    if not fallback and not refused:
+    if not broken and not fallback and not refused:
         print("  ✓ 全員が本物の採点で通った。")
     print()
-    return 1 if fallback else 0
+    return 1 if (broken or fallback) else 0
 
 
 if __name__ == "__main__":

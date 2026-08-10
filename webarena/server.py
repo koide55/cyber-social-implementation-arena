@@ -108,17 +108,32 @@ def default_https_context() -> ssl.SSLContext:
 
 def describe_request_error(exc: BaseException) -> str:
     if isinstance(exc, HTTPError):
-        detail = ""
-        try:
-            body = exc.read().decode("utf-8", errors="replace").strip()
-            if body:
-                parsed = json.loads(body)
-                message = parsed.get("error", {}).get("message")
-                detail = f": {message or body[:500]}"
-        except Exception:
-            detail = ""
-        return f"HTTP Error {exc.code}: {exc.reason}{detail}"
+        return f"HTTP Error {exc.code}: {exc.reason}{http_error_detail(exc)}"
     return str(exc)
+
+
+def http_error_detail(exc: HTTPError) -> str:
+    """応答の本文から、原因が書かれた一文を取り出す。
+
+    形が2種類ある。OpenAI は {"error": {"message": "..."}}、
+    Ollama は {"error": "model \"llama4\" not found"} と文字列で返す。
+    dict だけを想定していたため Ollama の本文を丸ごと捨てており、
+    「モデルが無い」が「404 Not Found」としか出なかった。
+    """
+    try:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not body:
+        return ""
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError:
+        return f": {body[:500]}"
+    error = parsed.get("error") if isinstance(parsed, dict) else None
+    if isinstance(error, dict):
+        error = error.get("message")
+    return f": {error or body[:500]}"
 
 
 def basic_auth_credentials() -> tuple[str, str]:
@@ -913,7 +928,9 @@ class OllamaAdapter(ChatAdapter):
             status = "ok"
             return response_text
         except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, LLMError) as exc:
-            error = str(exc)
+            # 応答の本文まで含める。Ollama は「どのモデルが無いか」を
+            # 本文で返すので、捨てると 404 の原因が分からなくなる。
+            error = describe_request_error(exc)
             raise LLMError(error) from exc
         finally:
             duration_ms = int((time.monotonic() - started) * 1000)

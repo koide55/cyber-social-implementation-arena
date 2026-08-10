@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sqlite3
@@ -7,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from webarena import server
 
@@ -823,6 +825,40 @@ class ObservationTests(unittest.TestCase):
             ["x" * 400], {"a": "B"}, 900.0, 0, unverified_quotes=3
         )
         self.assertIn("引用の裏取りができない観点 3件", flags)
+
+
+class ErrorDetailTests(unittest.TestCase):
+    """推論が失敗した理由を、本文まで残す。"""
+
+    def _error(self, body):
+        return HTTPError(
+            "http://127.0.0.1:11434/api/chat", 404, "Not Found", {},
+            io.BytesIO(body.encode()),
+        )
+
+    def test_ollama_says_which_model_is_missing(self):
+        """Ollama は error を文字列で返す。dict だけを想定していて捨てていた。"""
+        detail = server.describe_request_error(
+            self._error('{"error":"model \'gemma4:latest\' not found"}')
+        )
+        self.assertIn("gemma4:latest", detail)
+        self.assertIn("not found", detail)
+
+    def test_openai_nests_the_message(self):
+        detail = server.describe_request_error(
+            self._error('{"error":{"message":"invalid api key"}}')
+        )
+        self.assertIn("invalid api key", detail)
+
+    def test_a_body_that_is_not_json_still_shows(self):
+        detail = server.describe_request_error(self._error("<html>nope</html>"))
+        self.assertIn("nope", detail)
+
+    def test_an_empty_body_just_gives_the_status(self):
+        self.assertEqual(
+            server.describe_request_error(self._error("")),
+            "HTTP Error 404: Not Found",
+        )
 
 
 class InferenceQueueTests(unittest.TestCase):
