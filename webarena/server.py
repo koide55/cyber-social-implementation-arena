@@ -2773,15 +2773,19 @@ def main() -> None:
             f"Requeued {stale} observation job(s) left running by a previous run.",
             flush=True,
         )
+    queue = inference_queue()
+    # 働き手の数は枠の数に合わせる。1つだけだと、所見が溜まっていても
+    # 8回の推論を順番にこなすので、枠が空いたまま残る（実機で2枚目が
+    # 遊んでいた）。学生が来たときは優先度で必ず割り込めるので、
+    # 枠を埋めておいて構わない。
     workers = [
         ObservationWorker(args.db)
-        for _ in range(env_int("CYBER_ARENA_OBSERVATION_WORKERS", 1, 1))
+        for _ in range(env_int("CYBER_ARENA_OBSERVATION_WORKERS", queue.limit, 1))
     ]
     for worker in workers:
         worker.start()
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(args.db))
-    queue = inference_queue()
     endpoints = split_endpoints(os.environ.get("CYBER_ARENA_OLLAMA_URL", "")) or [
         "http://127.0.0.1:11434/api/chat"
     ]
