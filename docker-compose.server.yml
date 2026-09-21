@@ -1,0 +1,55 @@
+# Linux サーバ向け docker-compose サンプル（Docker Hub のイメージを pull して動かす）
+#
+# 使い方:
+#   1) このファイルと .env.server.example を同じディレクトリに置く
+#   2) cp .env.server.example .env  して .env を編集（最低限 BASIC_AUTH と OPENAI_API_KEY）
+#   3) docker compose -f docker-compose.server.yml pull
+#   4) docker compose -f docker-compose.server.yml up -d
+#   5) 管理画面 http://<サーバ>:8000/admin に管理者アカウントでログインして被験者を登録
+#      被験者の入口は http://<サーバ>:8000/experiment
+#
+# ネットワークに公開する場合は BASIC_AUTH_USERNAME / BASIC_AUTH_PASSWORD を必ず設定すること。
+# 空のままだと /healthz 以外も無認証で開く。
+
+services:
+  cyber-arena:
+    # 特定版に固定したいときは :latest を :2026-09-17 のような日付タグへ置き換える
+    image: koide/cyber-social-implementation-arena:${CYBER_ARENA_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      # "127.0.0.1:8000:8000" にすると外部公開せず、前段の nginx 等からだけ見えるようになる
+      - "${CYBER_ARENA_PORT:-8000}:8000"
+    environment:
+      CYBER_ARENA_DB: /data/arena.sqlite3
+      # 実験の既定は OpenAI。被験者のインタビューはこのプロバイダ・モデルに固定される
+      CYBER_ARENA_DEFAULT_PROVIDER: ${CYBER_ARENA_DEFAULT_PROVIDER:-openai}
+      CYBER_ARENA_DEFAULT_SCENARIO_ID: ${CYBER_ARENA_DEFAULT_SCENARIO_ID:-practice_ai_interview_minimal}
+      CYBER_ARENA_SQLITE_TIMEOUT_SECONDS: ${CYBER_ARENA_SQLITE_TIMEOUT_SECONDS:-30}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-5.5}
+      # OPENAI_API_KEY を渡すと、管理画面での登録より環境変数が優先される。
+      # 環境変数で固定したくない場合は空にして、管理画面「LLM設定」から登録する。
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # ---- 管理者アカウント（/admin と /teacher はこの資格情報だけが開ける） ----
+      BASIC_AUTH_USERNAME: ${BASIC_AUTH_USERNAME:-}
+      BASIC_AUTH_PASSWORD: ${BASIC_AUTH_PASSWORD:-}
+      BASIC_AUTH_REALM: ${BASIC_AUTH_REALM:-Cyber Social Implementation Arena}
+      # ---- Ollama をローカルGPUで使う場合だけ設定（既定の OpenAI 運用では不要） ----
+      # CYBER_ARENA_DEFAULT_PROVIDER を ollama にしたうえで次を有効化する
+      CYBER_ARENA_OLLAMA_URL: ${CYBER_ARENA_OLLAMA_URL:-http://host.docker.internal:11434/api/chat}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama4}
+      SSL_CERT_FILE: ${SSL_CERT_FILE:-}
+    volumes:
+      # 被験者アカウント・セッション・ログを保存する SQLite の置き場。消さないこと
+      - cyber_arena_data:/data
+    extra_hosts:
+      # host.docker.internal をホスト側 Ollama に向ける（Linux では host-gateway が必要）
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  cyber_arena_data:

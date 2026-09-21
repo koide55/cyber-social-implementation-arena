@@ -19,6 +19,16 @@ docker compose -f docker-compose.preview.yml pull
 docker compose -f docker-compose.preview.yml up
 ```
 
+Linux サーバへ Docker Hub のイメージを置いて公開する手順（ビルド・push・
+docker-compose サンプルを含む）は `docs/docker.md` にまとめてあります。
+サーバ用の compose サンプルは `docker-compose.server.yml`、環境変数の雛形は
+`.env.server.example` です。
+```bash
+cp .env.server.example .env   # BASIC_AUTH と OPENAI_API_KEY を設定
+docker compose -f docker-compose.server.yml pull
+docker compose -f docker-compose.server.yml up -d
+```
+
 ブラウザで `http://127.0.0.1:8000` を開きます。`.env.example` の
 `OPENAI_API_KEY`、`BASIC_AUTH_USERNAME`、`BASIC_AUTH_PASSWORD` は公開前に
 必ず自分の値へ変更してください。

@@ -1,0 +1,131 @@
+# Docker でのビルド・公開・デプロイ
+
+arena を Docker イメージにして Docker Hub（`koide/cyber-social-implementation-arena`）へ
+公開し、Linux サーバで動かす手順。arena は標準ライブラリだけで動くので、
+イメージにも追加の依存は入らない。
+
+## 0. 前提
+
+- ビルドする手元マシンに Docker（`docker --version`）
+- Docker Hub のアカウント（ここでは namespace を `koide` とする）
+- タグ運用は `latest` と日付タグ（例 `2026-09-17`）の併用
+
+**重要（Mac でビルドする場合）**: Apple Silicon の Mac で普通に `docker build` すると
+`arm64` のイメージができ、多くの Linux サーバ（`amd64`）では動かない。
+必ず下の `buildx --platform linux/amd64` を使うこと。
+
+## 1. Docker Hub にログイン（手元マシン）
+
+```bash
+docker login
+```
+
+ユーザ名とパスワード（またはアクセストークン）を入力する。
+このログインは自分の手で行う。
+
+## 2. ビルドしてタグ付け
+
+日付タグは適宜変える（`date +%Y-%m-%d` で当日の日付になる）。
+
+### 2a. サーバが amd64（普通のクラウド/研究室の x86 機）の場合
+
+Mac からでもクロスビルドできる。buildx はそのまま push まで行う。
+
+```bash
+cd ~/Documents/Playground/cyber-social-implementation-arena
+TAG=$(date +%Y-%m-%d)   # 例: 2026-09-17
+
+docker buildx build \
+  --platform linux/amd64 \
+  -t koide/cyber-social-implementation-arena:latest \
+  -t koide/cyber-social-implementation-arena:$TAG \
+  --push .
+```
+
+`--push` がついているので、ビルドと同時に Docker Hub へ登録される（→ 手順3は不要）。
+
+### 2b. 手元がビルド先サーバと同じアーキテクチャ（Linux amd64 上でビルド）の場合
+
+素の `docker build` でよい。
+
+```bash
+cd ~/…/cyber-social-implementation-arena
+TAG=$(date +%Y-%m-%d)
+
+docker build \
+  -t koide/cyber-social-implementation-arena:latest \
+  -t koide/cyber-social-implementation-arena:$TAG .
+```
+
+### 2c. amd64 と arm64 の両対応にしたい場合（任意）
+
+```bash
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  -t koide/cyber-social-implementation-arena:latest \
+  -t koide/cyber-social-implementation-arena:$TAG \
+  --push .
+```
+
+## 3. push（手順2bで素の build をした場合のみ）
+
+```bash
+docker push koide/cyber-social-implementation-arena:latest
+docker push koide/cyber-social-implementation-arena:$TAG
+```
+
+buildx に `--push` を付けた場合（2a / 2c）は済んでいるので不要。
+
+## 4. 動作確認（手元で 1 回起動してみる）
+
+```bash
+docker run --rm -p 8000:8000 \
+  -e BASIC_AUTH_USERNAME=arena-admin \
+  -e BASIC_AUTH_PASSWORD=test-pass \
+  -e OPENAI_MODEL=gpt-5.5 \
+  koide/cyber-social-implementation-arena:latest
+```
+
+`http://127.0.0.1:8000/healthz` が 200 を返せば OK。停止は Ctrl-C。
+
+## 5. Linux サーバで動かす
+
+サーバに `docker-compose.server.yml` と `.env.server.example` を置く。
+
+```bash
+# サーバ側
+cp .env.server.example .env
+# .env を編集: BASIC_AUTH_USERNAME / BASIC_AUTH_PASSWORD は必須。
+# OPENAI_API_KEY は環境変数で固定するならここに、管理画面から入れるなら空のまま。
+
+docker compose -f docker-compose.server.yml pull
+docker compose -f docker-compose.server.yml up -d
+docker compose -f docker-compose.server.yml logs -f   # 起動ログ
+```
+
+- 管理画面: `http://<サーバ>:8000/admin`（管理者アカウントでログイン）
+  - 「LLM設定」で OpenAI の鍵とモデルを登録（環境変数で入れた場合はそちらが優先）
+  - 「新規登録」で被験者アカウントを作成し、発行パスワードを配布
+- 被験者の入口: `http://<サーバ>:8000/experiment`
+- 教員/実施者の一覧: `http://<サーバ>:8000/teacher`
+
+### 公開時の注意
+
+- `BASIC_AUTH_*` を空のまま公開しない（`/healthz` 以外も無認証で開く）。
+- 平文 HTTP で鍵やパスワードをやり取りしないよう、前段に TLS 終端（nginx / caddy 等）を
+  置くのが望ましい。その場合は compose の ports を `127.0.0.1:8000:8000` にして、
+  リバースプロキシからだけ見えるようにする。
+- 被験者アカウント・セッション・ログは名前付きボリューム `cyber_arena_data`（`/data`）に
+  残る。消すと復元できないので、バックアップは `docker run --rm -v cyber_arena_data:/data
+  -v "$PWD":/backup busybox tar czf /backup/arena-data.tgz -C /data .` のように取る。
+
+## 6. 更新（新しい版を出したとき）
+
+```bash
+# 手元: 新しいタグでビルドして push（手順2）
+# サーバ:
+docker compose -f docker-compose.server.yml pull
+docker compose -f docker-compose.server.yml up -d
+```
+
+特定版に固定したいときは `.env` の `CYBER_ARENA_IMAGE_TAG` を日付タグにする。
