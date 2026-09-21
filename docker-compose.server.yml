@@ -25,6 +25,11 @@ services:
       CYBER_ARENA_DEFAULT_PROVIDER: ${CYBER_ARENA_DEFAULT_PROVIDER:-openai}
       CYBER_ARENA_DEFAULT_SCENARIO_ID: ${CYBER_ARENA_DEFAULT_SCENARIO_ID:-practice_ai_interview_minimal}
       CYBER_ARENA_SQLITE_TIMEOUT_SECONDS: ${CYBER_ARENA_SQLITE_TIMEOUT_SECONDS:-30}
+      # 推論の同時実行数。server.py の既定は 1 で、これは GPU 1枚で Ollama を
+      # 回す場合の値である（枠が GPU に対応している）。OpenAI には対応する
+      # 制約がないので、ここで明示的に上げる。設定し忘れると全員が1本の列に
+      # 並ぶ。決め方は docs/docker.md を見ること
+      CYBER_ARENA_INFERENCE_LIMIT: ${CYBER_ARENA_INFERENCE_LIMIT:-8}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-5.5}
       # OPENAI_API_KEY を渡すと、管理画面での登録より環境変数が優先される。
       # 環境変数で固定したくない場合は空にして、管理画面「LLM設定」から登録する。

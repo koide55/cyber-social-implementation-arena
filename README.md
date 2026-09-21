@@ -302,6 +302,11 @@ arena に入れ忘れていた。
 
 **GPU が複数あるなら話は別で、枚数だけ並列にできる。** 次節。
 
+**OpenAI で動かす場合も話は別である。** 枠は GPU の口に対応させたものなので、
+遠くの API を叩くだけの OpenAI にはこの制約が無い。既定1のままだと全員が
+1本の列に並ぶ。`docker-compose.server.yml` では 8 を入れてある。決め方は
+[docs/docker.md](docs/docker.md) に書いた。
+
 4つ直した。
 
 - **所見を学生の待ち時間から外す。** 所見は教員が読むもので、学生は待たなくてよい。
@@ -340,7 +345,7 @@ arena に入れ忘れていた。
 
 | 環境変数 | 既定 | 何を決めるか |
 | --- | ---: | --- |
-| `CYBER_ARENA_INFERENCE_LIMIT` | 1 | 同時に走らせる推論の数 |
+| `CYBER_ARENA_INFERENCE_LIMIT` | 1 | 同時に走らせる推論の数（GPU 向けの既定。OpenAI では上げる） |
 | `CYBER_ARENA_QUEUE_MAX_WAIT` | 600 | 学生を何秒待たせたら 503 を返すか |
 | `CYBER_ARENA_BACKGROUND_MAX_WAIT` | 3600 | 所見づくりが順番を待てる上限 |
 | `CYBER_ARENA_QUEUE_MAX_DEPTH` | 64 | 何件たまったらその場で断るか |
