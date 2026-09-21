@@ -19,10 +19,12 @@ docker compose -f docker-compose.preview.yml pull
 docker compose -f docker-compose.preview.yml up
 ```
 
-Linux サーバへ Docker Hub のイメージを置いて公開する手順（ビルド・push・
+Linux サーバへ Docker Hub のイメージを置いて動かす手順（ビルド・push・
 docker-compose サンプルを含む）は `docs/docker.md` にまとめてあります。
 サーバ用の compose サンプルは `docker-compose.server.yml`、環境変数の雛形は
-`.env.server.example` です。
+`.env.server.example` です。運用向けのイメージは問題文と採点観点を含むため、
+private な `koide/cyber-social-implementation-arena-server` に置きます。
+上の preview イメージ（public）とは別物です。
 ```bash
 cp .env.server.example .env   # BASIC_AUTH と OPENAI_API_KEY を設定
 docker compose -f docker-compose.server.yml pull

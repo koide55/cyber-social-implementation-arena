@@ -1,8 +1,18 @@
 # Docker でのビルド・公開・デプロイ
 
-arena を Docker イメージにして Docker Hub（`koide/cyber-social-implementation-arena`）へ
-公開し、Linux サーバで動かす手順。arena は標準ライブラリだけで動くので、
+arena を Docker イメージにして Docker Hub（`koide/cyber-social-implementation-arena-server`）へ
+置き、Linux サーバで動かす手順。arena は標準ライブラリだけで動くので、
 イメージにも追加の依存は入らない。
+
+**このイメージは private に置く。** 講義の理解度確認13本と脅威モデリングの
+事前・事後インタビュー、その予備（`scenarios_reserve/`）と採点観点が
+そのまま入るためである。`.dockerignore` では除いていない。除くと今度は
+配布のたびに人が入れ直すことになり、そちらのほうが落ちる。
+
+学生向けの preview イメージは別物で、public な
+`koide/cyber-social-implementation-arena` のまま置いてある
+（`docker-compose.preview.yml` と README_STUDENTS.md が指している）。
+問題文が入る前の版なので、混ぜないこと。
 
 ## 0. 前提
 
@@ -14,7 +24,7 @@ arena を Docker イメージにして Docker Hub（`koide/cyber-social-implemen
 `arm64` のイメージができ、多くの Linux サーバ（`amd64`）では動かない。
 必ず下の `buildx --platform linux/amd64` を使うこと。
 
-## 1. Docker Hub にログイン（手元マシン）
+## 1. Docker Hub にログインし、private リポジトリを先に作る（手元マシン）
 
 ```bash
 docker login
@@ -22,6 +32,14 @@ docker login
 
 ユーザ名とパスワード（またはアクセストークン）を入力する。
 このログインは自分の手で行う。
+
+続けて、Docker Hub の画面で
+`koide/cyber-social-implementation-arena-server` を **private** で作る。
+
+**先に作ること。** 無いリポジトリへ `docker push` すると Docker Hub が
+自動で作るが、そのとき **public になる**。気づかないまま問題文が出る。
+作ったあと、Repository の Settings で Visibility が Private になっているかを
+目で確かめる。
 
 ## 2. ビルドしてタグ付け
 
@@ -37,8 +55,8 @@ TAG=$(date +%Y-%m-%d)   # 例: 2026-09-17
 
 docker buildx build \
   --platform linux/amd64 \
-  -t koide/cyber-social-implementation-arena:latest \
-  -t koide/cyber-social-implementation-arena:$TAG \
+  -t koide/cyber-social-implementation-arena-server:latest \
+  -t koide/cyber-social-implementation-arena-server:$TAG \
   --push .
 ```
 
@@ -53,8 +71,8 @@ cd ~/…/cyber-social-implementation-arena
 TAG=$(date +%Y-%m-%d)
 
 docker build \
-  -t koide/cyber-social-implementation-arena:latest \
-  -t koide/cyber-social-implementation-arena:$TAG .
+  -t koide/cyber-social-implementation-arena-server:latest \
+  -t koide/cyber-social-implementation-arena-server:$TAG .
 ```
 
 ### 2c. amd64 と arm64 の両対応にしたい場合（任意）
@@ -62,16 +80,16 @@ docker build \
 ```bash
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  -t koide/cyber-social-implementation-arena:latest \
-  -t koide/cyber-social-implementation-arena:$TAG \
+  -t koide/cyber-social-implementation-arena-server:latest \
+  -t koide/cyber-social-implementation-arena-server:$TAG \
   --push .
 ```
 
 ## 3. push（手順2bで素の build をした場合のみ）
 
 ```bash
-docker push koide/cyber-social-implementation-arena:latest
-docker push koide/cyber-social-implementation-arena:$TAG
+docker push koide/cyber-social-implementation-arena-server:latest
+docker push koide/cyber-social-implementation-arena-server:$TAG
 ```
 
 buildx に `--push` を付けた場合（2a / 2c）は済んでいるので不要。
@@ -83,7 +101,7 @@ docker run --rm -p 8000:8000 \
   -e BASIC_AUTH_USERNAME=arena-admin \
   -e BASIC_AUTH_PASSWORD=test-pass \
   -e OPENAI_MODEL=gpt-5.5 \
-  koide/cyber-social-implementation-arena:latest
+  koide/cyber-social-implementation-arena-server:latest
 ```
 
 `http://127.0.0.1:8000/healthz` が 200 を返せば OK。停止は Ctrl-C。

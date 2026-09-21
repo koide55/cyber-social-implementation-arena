@@ -14,7 +14,7 @@
 services:
   cyber-arena:
     # 特定版に固定したいときは :latest を :2026-09-17 のような日付タグへ置き換える
-    image: koide/cyber-social-implementation-arena:${CYBER_ARENA_IMAGE_TAG:-latest}
+    image: koide/cyber-social-implementation-arena-server:${CYBER_ARENA_IMAGE_TAG:-latest}
     restart: unless-stopped
     ports:
       # "127.0.0.1:8000:8000" にすると外部公開せず、前段の nginx 等からだけ見えるようになる
