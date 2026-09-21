@@ -3,12 +3,14 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import hashlib
 import heapq
 import hmac
 import json
 import mimetypes
 import os
 import re
+import secrets
 import sqlite3
 import ssl
 import threading
@@ -165,6 +167,257 @@ def validate_basic_auth_header(
     )
 
 
+PBKDF2_ITERATIONS = 240_000
+USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.\-]{1,32}$")
+# 紛らわしい文字（l/1/I/O/0など）を除いた、口頭や紙で配りやすい字種。
+PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
+ROLE_ADMIN = "admin"
+ROLE_PARTICIPANT = "participant"
+# 管理者だけが触れる経路。/teacher は全員の回答が見えるので、
+# 被験者アカウントには開かない。
+ADMIN_ONLY_PREFIXES = ("/admin", "/api/admin", "/teacher", "/api/teacher")
+
+
+def is_admin_path(path: str) -> bool:
+    return any(
+        path == prefix or path.startswith(prefix + "/")
+        for prefix in ADMIN_ONLY_PREFIXES
+    )
+
+
+def hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS
+    )
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        algorithm, raw_iterations, salt_hex, digest_hex = stored.split("$")
+        iterations = int(raw_iterations)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except (ValueError, AttributeError):
+        return False
+    if algorithm != "pbkdf2_sha256" or iterations < 1:
+        return False
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return hmac.compare_digest(digest, expected)
+
+
+def generate_password(length: int = 12) -> str:
+    return "".join(secrets.choice(PASSWORD_ALPHABET) for _ in range(length))
+
+
+# 存在しない利用者名でも同じ時間だけ照合に費やすためのダミー。
+# 応答時間の差から登録済み利用者名を推測されないようにする。
+_DUMMY_PASSWORD_HASH = hash_password(generate_password())
+
+
+def decode_basic_auth_header(header: str | None) -> tuple[str, str] | None:
+    if not header or not header.startswith("Basic "):
+        return None
+    try:
+        decoded = base64.b64decode(header[6:].strip(), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    username, separator, password = decoded.partition(":")
+    if not separator:
+        return None
+    return username, password
+
+
+def public_user(row: Any) -> dict[str, Any]:
+    data = dict(row)
+    data.pop("password_hash", None)
+    data["enabled"] = bool(data.get("enabled"))
+    return data
+
+
+def find_user(conn: sqlite3.Connection, username: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM users WHERE username = ?", (username,)
+    ).fetchone()
+
+
+def normalize_username(raw: Any) -> str:
+    username = str(raw or "").strip()
+    if not USERNAME_PATTERN.match(username):
+        raise ValidationError(
+            "利用者名は半角英数字と . _ - のみ、1〜32文字で入力してください"
+        )
+    admin_username, _ = basic_auth_credentials()
+    if admin_username and username == admin_username:
+        raise ValidationError("管理者と同じ利用者名は登録できません")
+    return username
+
+
+def authenticate_participant(header: str | None, db_path: Path | None = None) -> str:
+    """Basic認証ヘッダを被験者アカウントと照合し、利用者名を返す。
+
+    一致しない場合は空文字。管理者アカウント（環境変数）の照合は
+    呼び出し側が先に行う。
+    """
+    pair = decode_basic_auth_header(header)
+    if pair is None:
+        return ""
+    username, password = pair
+    bootstrap(db_path)
+    with connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT username, password_hash FROM users WHERE username = ? AND enabled = 1",
+            (username,),
+        ).fetchone()
+    if row is None:
+        verify_password(password, _DUMMY_PASSWORD_HASH)
+        return ""
+    return username if verify_password(password, row["password_hash"]) else ""
+
+
+def admin_create_user(
+    body: dict[str, Any], db_path: Path | None = None
+) -> dict[str, Any]:
+    """被験者アカウントを登録する。パスワードは自動発行して一度だけ返す。"""
+    bootstrap(db_path)
+    username = normalize_username(body.get("username"))
+    display_name = str(body.get("display_name") or "").strip()[:64]
+    note = str(body.get("note") or "").strip()[:200]
+    password = str(body.get("password") or "") or generate_password()
+    if len(password) < 8:
+        raise ValidationError("パスワードは8文字以上にしてください")
+    now = utc_now()
+    with connect(db_path) as conn:
+        if find_user(conn, username) is not None:
+            raise ValidationError(f"利用者名 {username} は登録済みです")
+        conn.execute(
+            """
+            INSERT INTO users (
+                username, password_hash, display_name, note, enabled,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 1, ?, ?)
+            """,
+            (username, hash_password(password), display_name, note, now, now),
+        )
+        conn.commit()
+        row = find_user(conn, username)
+    return {"user": public_user(row), "password": password}
+
+
+def admin_update_user(
+    username: str, body: dict[str, Any], db_path: Path | None = None
+) -> dict[str, Any]:
+    bootstrap(db_path)
+    with connect(db_path) as conn:
+        row = find_user(conn, username)
+        if row is None:
+            raise ValueError(f"利用者 {username} が見つかりません")
+        display_name = body.get("display_name")
+        note = body.get("note")
+        enabled = body.get("enabled")
+        updates: dict[str, Any] = {}
+        if display_name is not None:
+            updates["display_name"] = str(display_name).strip()[:64]
+        if note is not None:
+            updates["note"] = str(note).strip()[:200]
+        if enabled is not None:
+            updates["enabled"] = 1 if enabled else 0
+        if not updates:
+            raise ValidationError("変更する項目がありません")
+        updates["updated_at"] = utc_now()
+        assignments = ", ".join(f"{key} = ?" for key in updates)
+        conn.execute(
+            f"UPDATE users SET {assignments} WHERE username = ?",
+            (*updates.values(), username),
+        )
+        conn.commit()
+        row = find_user(conn, username)
+    return {"user": public_user(row)}
+
+
+def admin_reset_password(
+    username: str, db_path: Path | None = None
+) -> dict[str, Any]:
+    """パスワードを再発行する。新しい値は一度だけ返す。"""
+    bootstrap(db_path)
+    password = generate_password()
+    with connect(db_path) as conn:
+        row = find_user(conn, username)
+        if row is None:
+            raise ValueError(f"利用者 {username} が見つかりません")
+        conn.execute(
+            "UPDATE users SET password_hash = ?, updated_at = ? WHERE username = ?",
+            (hash_password(password), utc_now(), username),
+        )
+        conn.commit()
+        row = find_user(conn, username)
+    return {"user": public_user(row), "password": password}
+
+
+def experiment_scenarios(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """実験（事前・事後インタビュー）用シナリオの一覧。preが先。"""
+    rows = conn.execute("SELECT scenario_json FROM scenarios").fetchall()
+    found = []
+    for row in rows:
+        scenario = json.loads(row["scenario_json"])
+        phase = str(scenario.get("experiment_phase") or "")
+        if phase:
+            found.append(
+                {
+                    "id": scenario["scenario_id"],
+                    "phase": phase,
+                    "title": scenario["title"],
+                }
+            )
+    order = {"pre": 0, "post": 1}
+    found.sort(key=lambda item: (order.get(item["phase"], 9), item["id"]))
+    return found
+
+
+def admin_users_overview(db_path: Path | None = None) -> dict[str, Any]:
+    """管理画面の一覧。登録済み利用者と、実験の進み具合をまとめて返す。"""
+    bootstrap(db_path)
+    with connect(db_path) as conn:
+        experiments = experiment_scenarios(conn)
+        rows = conn.execute("SELECT * FROM users ORDER BY username").fetchall()
+        users = []
+        for row in rows:
+            user = public_user(row)
+            user["session_count"] = conn.execute(
+                "SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?",
+                (user["username"],),
+            ).fetchone()["n"]
+            # フェーズ（pre/post）単位で最新のセッションを見る。
+            # 予備シナリオ（並行形式B）に差し替えても、同じフェーズなら
+            # 進行状況の追跡が切れないようにするため。
+            ids_by_phase: dict[str, list[str]] = {}
+            for experiment in experiments:
+                ids_by_phase.setdefault(experiment["phase"], []).append(
+                    experiment["id"]
+                )
+            progress: dict[str, Any] = {}
+            for phase, scenario_ids in ids_by_phase.items():
+                placeholders = ", ".join("?" for _ in scenario_ids)
+                latest = conn.execute(
+                    f"""
+                    SELECT id, scenario_id, status, started_at, finished_at
+                    FROM sessions
+                    WHERE user_id = ? AND scenario_id IN ({placeholders})
+                    ORDER BY started_at DESC LIMIT 1
+                    """,
+                    (user["username"], *scenario_ids),
+                ).fetchone()
+                progress[phase] = dict(latest) if latest else None
+            user["experiment"] = progress
+            users.append(user)
+    return {
+        "users": users,
+        "count": len(users),
+        "experiment_scenarios": experiments,
+    }
+
+
 class ArenaConnection(sqlite3.Connection):
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         try:
@@ -302,9 +555,24 @@ def init_db(db_path: Path | None = None) -> None:
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (session_id) REFERENCES sessions(id)
             );
+            -- 被験者アカウント。管理画面（/admin）で登録し、
+            -- Basic認証の照合に使う。パスワードはハッシュだけを保存する。
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                display_name TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         ensure_column(conn, "sessions", "student_id", "TEXT NOT NULL DEFAULT ''")
+        # ログを利用者に紐づけるための識別子。Basic認証でログインした
+        # 利用者名が入る。認証なしの開発利用では空のまま。
+        ensure_column(conn, "sessions", "user_id", "TEXT NOT NULL DEFAULT ''")
         ensure_column(conn, "sessions", "student_name", "TEXT NOT NULL DEFAULT ''")
         ensure_column(conn, "llm_calls", "provider", "TEXT NOT NULL DEFAULT 'ollama'")
 
@@ -433,13 +701,17 @@ def public_default_scenario_id(db_path: Path | None = None) -> str:
 # 競技の利用者は関係のない講義シナリオを13本見ることになる。
 TRACK_LECTURE = "lecture"
 TRACK_ARENA = "arena"
+TRACK_EXPERIMENT = "experiment"
 
 
 def scenario_track(scenario: dict[str, Any]) -> str:
     """シナリオがどちらの入口のものか。
 
-    requires_student を立てているものが講義の回である。
+    requires_student を立てているものが講義の回、
+    experiment_phase（pre/post）を持つものが評価実験のインタビューである。
     """
+    if scenario.get("experiment_phase"):
+        return TRACK_EXPERIMENT
     return TRACK_LECTURE if scenario.get("requires_student") else TRACK_ARENA
 
 
@@ -473,6 +745,7 @@ def list_scenarios(
                     "player_instructions": scenario.get("player_instructions", ""),
                     "guardrail_warning": scenario.get("guardrails", {}).get("warning", ""),
                     "requires_student": bool(scenario.get("requires_student")),
+                    "experiment_phase": scenario.get("experiment_phase", ""),
                     "question_plan": scenario["question_plan"],
                     "rubric": scenario["rubric"],
                     "must_cover": scenario.get("must_cover", []),
@@ -1436,6 +1709,7 @@ def public_session_payload(
             "player_instructions": scenario.get("player_instructions", ""),
             "guardrail_warning": scenario.get("guardrails", {}).get("warning", ""),
             "requires_student": bool(scenario.get("requires_student")),
+            "experiment_phase": scenario.get("experiment_phase", ""),
             "question_plan": scenario["question_plan"],
             "rubric": scenario["rubric"],
             "must_cover": scenario.get("must_cover", []),
@@ -1451,7 +1725,9 @@ def public_session_payload(
     }
     if include_score:
         payload["score"] = get_score(conn, session_id)
-    if scenario.get("requires_student"):
+    if scenario.get("requires_student") or scenario.get("experiment_phase"):
+        # 実験のインタビューでも点数は見せない。事前と事後で被験者の
+        # 行動が点数に引きずられると、測りたい変化が測れなくなる。
         hide_numeric_score(payload)
     return payload
 
@@ -1484,6 +1760,25 @@ def hide_numeric_score(payload: dict[str, Any]) -> dict[str, Any]:
             score.pop(key, None)
     payload["graded_by_teacher"] = True
     return payload
+
+
+def sanitize_score_for_player(
+    scenario: dict[str, Any], score: dict[str, Any]
+) -> dict[str, Any]:
+    """点数を見せないシナリオでは、採点結果の数字を応答から落とす。
+
+    public_session_payload は隠すが、採点直後の応答は生の採点結果で
+    payload["score"] を上書きしていたため、そこから数字が漏れていた。
+    言葉の講評は残す。
+    """
+    if not (scenario.get("requires_student") or scenario.get("experiment_phase")):
+        return score
+    clean = dict(score)
+    clean.pop("total_score", None)
+    clean.pop("subscores", None)
+    for key in RUBRIC_MAX:
+        clean.pop(key, None)
+    return clean
 
 
 class ValidationError(ValueError):
@@ -1521,6 +1816,8 @@ def fix_lecture_request(conn: sqlite3.Connection, body: dict[str, Any]) -> dict[
     学生ごとにモデルが違うと、所見も採点も条件が揃わない。成績の参考資料に
     するものなので、ここは学生に決めさせない。
 
+    評価実験のインタビューも同じ理由で固定する。被験者ごとに
+    モデルが違うと、事前と事後の比較条件が揃わない。
     競技として使う既存のシナリオでは、いままでどおり指定できる。
     """
     scenario_id = body.get("scenario_id") or resolve_default_scenario_id(conn)
@@ -1528,7 +1825,7 @@ def fix_lecture_request(conn: sqlite3.Connection, body: dict[str, Any]) -> dict[
         scenario = get_scenario(conn, scenario_id)
     except ValueError:
         return body
-    if scenario_track(scenario) != TRACK_LECTURE:
+    if scenario_track(scenario) not in (TRACK_LECTURE, TRACK_EXPERIMENT):
         return body
     fixed = dict(body)
     for key in ("provider", "model", "openai_api_key"):
@@ -1547,6 +1844,7 @@ def start_session(
     *,
     student_id: str | None = None,
     student_name: str | None = None,
+    user_id: str | None = None,
     db_path: Path | None = None,
     adapter: ChatAdapter | None = None,
 ) -> dict[str, Any]:
@@ -1563,8 +1861,8 @@ def start_session(
             INSERT INTO sessions (
                 id, scenario_id, mode, difficulty, status,
                 current_question_index, started_at, model_provider, model_name,
-                student_id, student_name
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                student_id, student_name, user_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 session_id,
@@ -1578,6 +1876,7 @@ def start_session(
                 adapter.model,
                 sid,
                 sname,
+                (user_id or "").strip()[:64],
             ),
         )
         conn.commit()
@@ -1613,7 +1912,13 @@ def answer_session(
             # 回答はすでに記録してあるので、二重に積まずに採点だけやり直す。
             score = score_session_locked(conn, session_id, scenario, adapter)
             payload = public_session_payload(conn, session_id, include_score=True)
-            payload.update({"accepted": True, "completed": True, "score": score})
+            payload.update(
+                {
+                    "accepted": True,
+                    "completed": True,
+                    "score": sanitize_score_for_player(scenario, score),
+                }
+            )
             return payload
 
         question_index = int(session["current_question_index"])
@@ -1648,7 +1953,13 @@ def answer_session(
             conn.commit()
             score = score_session_locked(conn, session_id, scenario, adapter)
             payload = public_session_payload(conn, session_id, include_score=True)
-            payload.update({"accepted": True, "completed": True, "score": score})
+            payload.update(
+                {
+                    "accepted": True,
+                    "completed": True,
+                    "score": sanitize_score_for_player(scenario, score),
+                }
+            )
             return payload
 
         next_index = question_index + 1
@@ -2219,6 +2530,7 @@ def teacher_sessions(
                     "session_id": session["id"],
                     "student_id": session.get("student_id", ""),
                     "student_name": session.get("student_name", ""),
+                    "user_id": session.get("user_id", ""),
                     "scenario_id": session["scenario_id"],
                     "scenario_title": scenario["title"],
                     "status": session["status"],
@@ -2271,6 +2583,7 @@ def teacher_session_detail(
                 "session_id": session["id"],
                 "student_id": session.get("student_id", ""),
                 "student_name": session.get("student_name", ""),
+                "user_id": session.get("user_id", ""),
                 "scenario_title": scenario["title"],
                 "status": session["status"],
                 "started_at": session["started_at"],
@@ -2599,7 +2912,9 @@ def score_session(
             model=session.get("model_name"),
         )
         scenario = get_scenario(conn, session["scenario_id"])
-        return score_session_locked(conn, session_id, scenario, adapter)
+        return sanitize_score_for_player(
+            scenario, score_session_locked(conn, session_id, scenario, adapter)
+        )
 
 
 def export_session(session_id: str, *, db_path: Path | None = None) -> dict[str, Any]:
@@ -2617,7 +2932,9 @@ class ArenaHandler(BaseHTTPRequestHandler):
     server_version = "CyberArenaHTTP/0.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        print(f"{self.address_string()} - {fmt % args}")
+        # 利用者の識別子つきでアクセスを記録する。未認証は "-"。
+        user = getattr(self, "auth_username", "") or "-"
+        print(f"{self.address_string()} - {user} - {fmt % args}")
 
     def send_json(self, data: Any, status: int = 200) -> None:
         body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
@@ -2641,14 +2958,49 @@ class ArenaHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def request_is_authorized(self, path: str) -> bool:
+        """認証と権限の確認。通ったら auth_username / auth_role を残す。
+
+        - 環境変数の BASIC_AUTH_USERNAME/PASSWORD は管理者アカウント。
+          管理画面（/admin）と教員画面（/teacher）はこれだけが通る。
+        - 管理画面で登録した被験者アカウント（usersテーブル）は
+          それ以外の画面とAPIに入れる。
+        - 環境変数が未設定なら今までどおり認証なし（ローカル開発用）。
+        """
+        self.auth_username = ""
+        self.auth_role = ""
         if path == "/healthz":
             return True
         username, password = basic_auth_credentials()
         if not username or not password:
+            # 開発用。認証なしで全て使えるので、管理者として扱う。
+            self.auth_role = ROLE_ADMIN
             return True
-        if validate_basic_auth_header(self.headers.get("Authorization"), username, password):
+        header = self.headers.get("Authorization")
+        if validate_basic_auth_header(header, username, password):
+            self.auth_username = username
+            self.auth_role = ROLE_ADMIN
+            return True
+        participant = authenticate_participant(header, self.database_path)
+        if participant:
+            self.auth_username = participant
+            self.auth_role = ROLE_PARTICIPANT
+            if is_admin_path(path):
+                self.send_error_json(
+                    HTTPStatus.FORBIDDEN, "この画面は管理者のみ利用できます"
+                )
+                return False
             return True
         self.send_basic_auth_challenge()
+        return False
+
+    def require_admin(self) -> bool:
+        """管理者だけに許す操作の前に呼ぶ。認証は通っているが権限が
+        足りない被験者には403を返す。認証なし運用（開発）は管理者扱い。"""
+        if getattr(self, "auth_role", "") == ROLE_ADMIN:
+            return True
+        self.send_error_json(
+            HTTPStatus.FORBIDDEN, "この操作は管理者のみ実行できます"
+        )
         return False
 
     def read_json(self) -> dict[str, Any]:
@@ -2672,7 +3024,7 @@ class ArenaHandler(BaseHTTPRequestHandler):
             elif path == "/api/scenarios":
                 query = parse_qs(parsed.query)
                 track = (query.get("track") or [None])[0]
-                if track not in (None, TRACK_LECTURE, TRACK_ARENA):
+                if track not in (None, TRACK_LECTURE, TRACK_ARENA, TRACK_EXPERIMENT):
                     raise ValidationError(f"unknown track: {track}")
                 self.send_json(
                     {
@@ -2683,6 +3035,8 @@ class ArenaHandler(BaseHTTPRequestHandler):
                         ),
                     }
                 )
+            elif path == "/api/admin/users":
+                self.send_json(admin_users_overview(self.database_path))
             elif path.startswith("/api/teacher/sessions/"):
                 self.send_json(
                     teacher_session_detail(
@@ -2697,7 +3051,7 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 )
             elif path.startswith("/api/sessions/"):
                 self.handle_session_get(path, parse_qs(parsed.query))
-            elif path in ("/", "/teacher", "/lecture") or path.startswith("/static/"):
+            elif path in ("/", "/teacher", "/lecture", "/experiment", "/admin") or path.startswith("/static/"):
                 self.serve_static(path)
             else:
                 self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
@@ -2737,17 +3091,33 @@ class ArenaHandler(BaseHTTPRequestHandler):
                     body.get("model"),
                     student_id=body.get("student_id"),
                     student_name=body.get("student_name"),
+                    user_id=self.auth_username,
                     db_path=self.database_path,
                     adapter=self.adapter or session_adapter,
                 )
                 self.send_json(payload, HTTPStatus.CREATED.value)
             elif path == "/api/queue":
                 self.send_json(queue_status(self.database_path))
+            elif path == "/api/admin/users":
+                payload = admin_create_user(self.read_json(), self.database_path)
+                self.send_json(payload, HTTPStatus.CREATED.value)
+            elif path.startswith("/api/admin/users/") and path.endswith("/password"):
+                username = path.split("/")[4]
+                self.send_json(admin_reset_password(username, self.database_path))
+            elif path.startswith("/api/admin/users/"):
+                username = path.split("/")[4]
+                self.send_json(
+                    admin_update_user(username, self.read_json(), self.database_path)
+                )
             elif path == "/api/settings":
+                if not self.require_admin():
+                    return
                 body = self.read_json()
                 payload = update_settings(body, db_path=self.database_path)
                 self.send_json(payload)
             elif path == "/api/llm/test":
+                if not self.require_admin():
+                    return
                 body = self.read_json()
                 payload, status = test_llm_connection(body, db_path=self.database_path)
                 self.send_json(payload, status)
@@ -2819,7 +3189,9 @@ class ArenaHandler(BaseHTTPRequestHandler):
             target = STATIC_DIR / "index.html"
         elif path == "/teacher":
             target = STATIC_DIR / "teacher.html"
-        elif path == "/lecture":
+        elif path == "/admin":
+            target = STATIC_DIR / "admin.html"
+        elif path in ("/lecture", "/experiment"):
             # 画面は同じものを使い、入口で扱いを切り換える。
             # 別ファイルにすると同じ改修を2箇所に当てることになる。
             target = STATIC_DIR / "index.html"

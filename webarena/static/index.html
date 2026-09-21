@@ -9,7 +9,11 @@
       // 入口の種類を、描画が始まる前に決める。あとから JS で隠すと
       // 学生の画面に設定欄が一瞬見えてしまう。
       document.documentElement.dataset.track =
-        location.pathname === "/lecture" ? "lecture" : "arena";
+        location.pathname === "/lecture"
+          ? "lecture"
+          : location.pathname === "/experiment"
+            ? "experiment"
+            : "arena";
     </script>
   </head>
   <body>

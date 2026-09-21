@@ -604,6 +604,7 @@ button:hover,
 /* 入口ごとの出し分け。理解度確認では学生に設定を触らせない。
    .model-settings などに display: grid があるので、hidden 属性では
    消えない。属性ではなく規則で消す（詳細度もこちらが勝つ）。 */
-[data-track="lecture"] .arena-only {
+[data-track="lecture"] .arena-only,
+[data-track="experiment"] .arena-only {
   display: none;
 }

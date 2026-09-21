@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>管理画面 — ユーザ登録</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="/static/teacher.css" />
+    <link rel="stylesheet" href="/static/admin.css" />
+  </head>
+  <body class="teacher-body">
+    <header class="teacher-header">
+      <h1>管理画面 — 被験者アカウント</h1>
+      <div class="teacher-controls">
+        <button id="reloadButton" type="button">再読み込み</button>
+        <a href="/teacher">教員用一覧へ</a>
+        <p id="summary" class="teacher-summary"></p>
+      </div>
+    </header>
+
+    <p class="teacher-note">
+      ここで登録したアカウントで、被験者は Basic 認証によりログインします。
+      パスワードは発行した瞬間にだけ表示され、サーバにはハッシュしか残りません。
+      控えを取ってから被験者に配布してください。
+      被験者用の入口は <code>/experiment</code> です。
+    </p>
+
+    <section class="admin-form-block" id="llmSettingsBlock">
+      <h2>LLM設定（実験共通）</h2>
+      <p class="settings-lead">
+        被験者のインタビューは、ここで設定したプロバイダ・モデル・APIキーを
+        使います。事前・事後で条件を揃えるため、被験者側では変更できません。
+      </p>
+      <form id="settingsForm" class="admin-form">
+        <label>
+          <span>プロバイダ</span>
+          <select id="providerSelect"></select>
+        </label>
+        <label id="openaiModelField">
+          <span>OpenAI モデル</span>
+          <input id="openaiModelInput" list="openaiModelExamples" autocomplete="off"
+                 maxlength="120" placeholder="gpt-5.5" />
+          <datalist id="openaiModelExamples"></datalist>
+        </label>
+        <label id="ollamaModelField">
+          <span>Ollama モデル</span>
+          <input id="ollamaModelInput" list="ollamaModelExamples" autocomplete="off"
+                 maxlength="120" placeholder="llama4" />
+          <datalist id="ollamaModelExamples"></datalist>
+        </label>
+        <label id="apiKeyField">
+          <span>OpenAI APIキー</span>
+          <input id="apiKeyInput" type="password" autocomplete="off"
+                 placeholder="sk-... を登録" />
+        </label>
+        <button type="submit">設定を保存</button>
+        <button id="testConnButton" type="button" class="secondary">接続テスト</button>
+        <button id="clearKeyButton" type="button" class="secondary">APIキーを削除</button>
+      </form>
+      <p id="settingsStatus" class="form-status">設定を読み込み中…</p>
+    </section>
+
+    <section class="admin-form-block">
+      <h2>新規登録</h2>
+      <form id="createForm" class="admin-form">
+        <label>
+          <span>利用者名（半角英数字・必須）</span>
+          <input id="usernameInput" autocomplete="off" maxlength="32"
+                 pattern="[A-Za-z0-9_.\-]{1,32}" required placeholder="p01" />
+        </label>
+        <label>
+          <span>表示名</span>
+          <input id="displayNameInput" autocomplete="off" maxlength="64"
+                 placeholder="九大 太郎" />
+        </label>
+        <label>
+          <span>メモ</span>
+          <input id="noteInput" autocomplete="off" maxlength="200"
+                 placeholder="第1グループ" />
+        </label>
+        <button type="submit">登録してパスワードを発行</button>
+      </form>
+      <div id="issuedBox" class="issued-box" hidden>
+        <p class="issued-title">発行しました。この画面でしか表示されません。</p>
+        <p class="issued-cred">
+          利用者名 <code id="issuedUsername"></code> ／
+          パスワード <code id="issuedPassword"></code>
+          <button id="copyIssuedButton" type="button">コピー</button>
+        </p>
+      </div>
+      <p id="formStatus" class="form-status"></p>
+    </section>
+
+    <main>
+      <h2>登録済みユーザ</h2>
+      <table class="teacher-table">
+        <thead>
+          <tr>
+            <th>利用者名</th>
+            <th>表示名</th>
+            <th>メモ</th>
+            <th>状態</th>
+            <th>事前インタビュー</th>
+            <th>事後インタビュー</th>
+            <th class="num">セッション数</th>
+            <th>登録日</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p id="empty" class="teacher-empty" hidden>まだユーザが登録されていません。</p>
+    </main>
+
+    <script src="/static/admin.js"></script>
+  </body>
+</html>

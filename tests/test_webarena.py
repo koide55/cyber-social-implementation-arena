@@ -1034,11 +1034,14 @@ class EntryTrackTests(unittest.TestCase):
     def test_each_entrance_shows_only_its_own(self):
         lecture = server.list_scenarios(self.db, server.TRACK_LECTURE)
         arena = server.list_scenarios(self.db, server.TRACK_ARENA)
+        experiment = server.list_scenarios(self.db, server.TRACK_EXPERIMENT)
         both = server.list_scenarios(self.db)
-        self.assertTrue(lecture and arena)
+        self.assertTrue(lecture and arena and experiment)
         self.assertTrue(all(x["requires_student"] for x in lecture))
         self.assertTrue(all(not x["requires_student"] for x in arena))
-        self.assertEqual(len(both), len(lecture) + len(arena))
+        self.assertTrue(all(not x["experiment_phase"] for x in arena))
+        self.assertTrue(all(x["experiment_phase"] for x in experiment))
+        self.assertEqual(len(both), len(lecture) + len(arena) + len(experiment))
 
     def test_lectures_are_ordered_by_number(self):
         """題名順だと「第10回」が「第1回」より前に来る。"""
@@ -1611,3 +1614,352 @@ class ObservationJobTests(unittest.TestCase):
         with server.connect(self.db) as conn:
             self.assertEqual(len(server.get_observations(conn, "j4")), 8)
         self.assertEqual(server.queue_status(self.db)["observations"]["done"], 1)
+class UserAccountTests(unittest.TestCase):
+    """管理画面で登録する被験者アカウントとBasic認証の照合。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "arena.sqlite3"
+        self.addCleanup(self.tmp.cleanup)
+        server.bootstrap(self.db)
+
+    @staticmethod
+    def header(username, password):
+        raw = f"{username}:{password}".encode("utf-8")
+        return "Basic " + __import__("base64").b64encode(raw).decode("ascii")
+
+    def test_password_hash_roundtrip(self):
+        stored = server.hash_password("correct horse")
+        self.assertTrue(server.verify_password("correct horse", stored))
+        self.assertFalse(server.verify_password("wrong", stored))
+        self.assertNotIn("correct horse", stored)
+
+    def test_create_user_returns_password_once_and_authenticates(self):
+        created = server.admin_create_user(
+            {"username": "p01", "display_name": "被験者1"}, self.db
+        )
+        password = created["password"]
+        self.assertGreaterEqual(len(password), 8)
+        self.assertNotIn("password_hash", created["user"])
+        self.assertEqual(
+            server.authenticate_participant(self.header("p01", password), self.db),
+            "p01",
+        )
+        self.assertEqual(
+            server.authenticate_participant(self.header("p01", "bad"), self.db), ""
+        )
+        self.assertEqual(
+            server.authenticate_participant(self.header("ghost", password), self.db),
+            "",
+        )
+
+    def test_duplicate_and_invalid_usernames_are_rejected(self):
+        server.admin_create_user({"username": "p01"}, self.db)
+        with self.assertRaises(server.ValidationError):
+            server.admin_create_user({"username": "p01"}, self.db)
+        with self.assertRaises(server.ValidationError):
+            server.admin_create_user({"username": "日本語"}, self.db)
+        with self.assertRaises(server.ValidationError):
+            server.admin_create_user({"username": ""}, self.db)
+
+    def test_disabled_user_cannot_authenticate(self):
+        created = server.admin_create_user({"username": "p02"}, self.db)
+        password = created["password"]
+        server.admin_update_user("p02", {"enabled": False}, self.db)
+        self.assertEqual(
+            server.authenticate_participant(self.header("p02", password), self.db), ""
+        )
+        server.admin_update_user("p02", {"enabled": True}, self.db)
+        self.assertEqual(
+            server.authenticate_participant(self.header("p02", password), self.db),
+            "p02",
+        )
+
+    def test_reset_password_invalidates_the_old_one(self):
+        created = server.admin_create_user({"username": "p03"}, self.db)
+        old_password = created["password"]
+        reset = server.admin_reset_password("p03", self.db)
+        self.assertNotEqual(old_password, reset["password"])
+        self.assertEqual(
+            server.authenticate_participant(self.header("p03", old_password), self.db),
+            "",
+        )
+        self.assertEqual(
+            server.authenticate_participant(
+                self.header("p03", reset["password"]), self.db
+            ),
+            "p03",
+        )
+
+    def test_admin_username_cannot_be_registered(self):
+        with patch.dict(
+            os.environ,
+            {"BASIC_AUTH_USERNAME": "arena", "BASIC_AUTH_PASSWORD": "secret"},
+        ):
+            with self.assertRaises(server.ValidationError):
+                server.admin_create_user({"username": "arena"}, self.db)
+
+    def test_admin_paths_are_admin_only(self):
+        for path in ("/admin", "/api/admin/users", "/teacher", "/api/teacher/sessions"):
+            self.assertTrue(server.is_admin_path(path), path)
+        for path in ("/", "/experiment", "/api/sessions", "/api/scenarios", "/static/app.js"):
+            self.assertFalse(server.is_admin_path(path), path)
+
+    def test_overview_reports_experiment_progress(self):
+        created = server.admin_create_user({"username": "p04"}, self.db)
+        payload = server.start_session(
+            "threat_modeling_pre_interview",
+            user_id="p04",
+            db_path=self.db,
+            adapter=FakeAdapter(),
+        )
+        overview = server.admin_users_overview(self.db)
+        phases = [x["phase"] for x in overview["experiment_scenarios"]]
+        self.assertEqual(phases, ["pre", "post"])
+        user = next(u for u in overview["users"] if u["username"] == "p04")
+        self.assertEqual(user["experiment"]["pre"]["status"], "questioning")
+        self.assertIsNone(user["experiment"]["post"])
+        self.assertEqual(user["session_count"], 1)
+        self.assertEqual(payload["session"]["user_id"], "p04")
+
+
+class ExperimentTrackTests(unittest.TestCase):
+    """評価実験（事前・事後インタビュー）の入口。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "arena.sqlite3"
+        self.addCleanup(self.tmp.cleanup)
+        server.bootstrap(self.db)
+
+    def test_experiment_scenarios_are_pre_then_post(self):
+        items = server.list_scenarios(self.db, server.TRACK_EXPERIMENT)
+        self.assertEqual(
+            [x["id"] for x in items],
+            ["threat_modeling_pre_interview", "threat_modeling_post_interview"],
+        )
+
+    def test_experiment_request_is_fixed_like_a_lecture(self):
+        """モデルや難易度が被験者ごとに違うと、事前と事後を比べられない。"""
+        with server.connect(self.db) as conn:
+            fixed = server.fix_lecture_request(conn, {
+                "scenario_id": "threat_modeling_pre_interview",
+                "provider": "openai",
+                "model": "gpt-5.5",
+                "mode": "pressure",
+                "difficulty": "hard",
+            })
+        self.assertNotIn("provider", fixed)
+        self.assertNotIn("model", fixed)
+        self.assertEqual(fixed["mode"], "practice")
+        self.assertEqual(fixed["difficulty"], "normal")
+
+    def test_experiment_session_hides_numeric_scores(self):
+        payload = server.start_session(
+            "threat_modeling_pre_interview",
+            user_id="p01",
+            db_path=self.db,
+            adapter=FakeAdapter(),
+        )
+        session_id = payload["session"]["id"]
+        for _ in range(10):
+            result = server.answer_session(
+                session_id,
+                "結論から言うと、設計段階で脅威を洗い出すための活動だと理解しています。",
+                db_path=self.db,
+                adapter=FakeAdapter(),
+            )
+        self.assertTrue(result.get("completed"))
+        self.assertTrue(result.get("graded_by_teacher"))
+        self.assertNotIn("total_score", result["session"])
+        self.assertNotIn("total_score", result["score"])
+        self.assertNotIn("technical_accuracy", result["score"])
+
+    def test_experiment_session_records_the_user(self):
+        payload = server.start_session(
+            "threat_modeling_pre_interview",
+            user_id="p09",
+            db_path=self.db,
+            adapter=FakeAdapter(),
+        )
+        exported = server.export_session(payload["session"]["id"], db_path=self.db)
+        self.assertEqual(exported["session"]["user_id"], "p09")
+class ReserveScenarioTests(unittest.TestCase):
+    """予備シナリオ（並行形式B）。サーバは読まないが、差し替えたときに
+    そのまま動く形になっていることを確かめておく。"""
+
+    RESERVE_DIR = Path(server.__file__).resolve().parent / "data" / "scenarios_reserve"
+
+    def load(self, name):
+        with (self.RESERVE_DIR / name).open(encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def active(self, name):
+        with (server.SCENARIO_DIR / name).open(encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_reserve_scenarios_are_not_served(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "arena.sqlite3"
+        server.bootstrap(db)
+        ids = [x["id"] for x in server.list_scenarios(db, server.TRACK_EXPERIMENT)]
+        self.assertNotIn("threat_modeling_pre_interview_b", ids)
+        self.assertNotIn("threat_modeling_post_interview_b", ids)
+
+    def test_reserve_scenarios_are_valid_parallel_forms(self):
+        pairs = [
+            ("threat_modeling_pre_interview_b.json",
+             "threat_modeling_pre_interview.json", "pre"),
+            ("threat_modeling_post_interview_b.json",
+             "threat_modeling_post_interview.json", "post"),
+        ]
+        for reserve_name, active_name, phase in pairs:
+            reserve = self.load(reserve_name)
+            active = self.active(active_name)
+            self.assertEqual(reserve["experiment_phase"], phase)
+            self.assertNotEqual(reserve["scenario_id"], active["scenario_id"])
+            # 問題数と評価観点が一致していないと、事前・事後の比較や
+            # AとBの差し替えができない。
+            self.assertEqual(
+                len(reserve["question_plan"]), len(active["question_plan"])
+            )
+            self.assertEqual(
+                len(reserve["question_examples"]), len(reserve["question_plan"])
+            )
+            reserve_items = reserve["rubric"]["items"]
+            active_items = active["rubric"]["items"]
+            self.assertEqual(
+                [i["key"] for i in reserve_items], [i["key"] for i in active_items]
+            )
+            self.assertEqual(
+                [i["max"] for i in reserve_items], [i["max"] for i in active_items]
+            )
+            self.assertEqual(
+                {i["key"] for i in reserve_items}, set(server.RUBRIC_MAX)
+            )
+            self.assertEqual(sum(i["max"] for i in reserve_items), 100)
+            for item in reserve_items:
+                self.assertIn("anchors", item, item["key"])
+            # 質問の題材は変えてある（丸ごとの使い回しではない）
+            self.assertNotEqual(
+                reserve["question_examples"], active["question_examples"]
+            )
+
+    def test_overview_follows_a_swapped_in_reserve_scenario(self):
+        """予備に差し替えても、同じフェーズなら進行状況の追跡が切れない。"""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "arena.sqlite3"
+        server.bootstrap(db)
+        reserve = self.load("threat_modeling_pre_interview_b.json")
+        with server.connect(db) as conn:
+            conn.execute(
+                """
+                INSERT INTO scenarios (
+                    id, title, description, player_role, interviewer_role,
+                    audience, question_plan_json, rubric_json, guardrails_json,
+                    scenario_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    reserve["scenario_id"], reserve["title"],
+                    reserve["description"], reserve["player_role"],
+                    reserve["interviewer_role"], reserve["audience"],
+                    json.dumps(reserve["question_plan"], ensure_ascii=False),
+                    json.dumps(reserve["rubric"], ensure_ascii=False),
+                    json.dumps(reserve["guardrails"], ensure_ascii=False),
+                    json.dumps(reserve, ensure_ascii=False),
+                    server.utc_now(), server.utc_now(),
+                ),
+            )
+            conn.commit()
+        server.admin_create_user({"username": "p10"}, db)
+        server.start_session(
+            "threat_modeling_pre_interview_b",
+            user_id="p10",
+            db_path=db,
+            adapter=FakeAdapter(),
+        )
+        overview = server.admin_users_overview(db)
+        user = next(u for u in overview["users"] if u["username"] == "p10")
+        self.assertIsNotNone(user["experiment"]["pre"])
+        self.assertEqual(
+            user["experiment"]["pre"]["scenario_id"],
+            "threat_modeling_pre_interview_b",
+        )
+class SettingsAccessControlTests(unittest.TestCase):
+    """LLM設定の書き込みは管理者だけ。被験者は変更できない。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "arena.sqlite3"
+        self.addCleanup(self.tmp.cleanup)
+        server.bootstrap(self.db)
+        self.env = patch.dict(
+            os.environ,
+            {"BASIC_AUTH_USERNAME": "arena-admin", "BASIC_AUTH_PASSWORD": "secret"},
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.httpd = server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), server.make_handler(self.db)
+        )
+        self.port = self.httpd.server_address[1]
+        t = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(self.httpd.shutdown)
+
+    def call(self, path, method="GET", body=None, user=None, passwd=None):
+        import urllib.request, urllib.error, base64
+        url = f"http://127.0.0.1:{self.port}{path}"
+        req = urllib.request.Request(url, method=method)
+        if user is not None:
+            token = base64.b64encode(f"{user}:{passwd}".encode()).decode()
+            req.add_header("Authorization", f"Basic {token}")
+        if body is not None:
+            req.data = json.dumps(body).encode()
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, None
+
+    def _participant(self):
+        created = server.admin_create_user({"username": "p01"}, self.db)
+        return "p01", created["password"]
+
+    def test_admin_can_read_and_write_settings(self):
+        st, data = self.call("/api/settings", user="arena-admin", passwd="secret")
+        self.assertEqual(st, 200)
+        st, data = self.call(
+            "/api/settings", "POST", {"provider": "openai", "openai_model": "gpt-5.5"},
+            user="arena-admin", passwd="secret",
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(data["provider"], "openai")
+        self.assertEqual(data["openai_model"], "gpt-5.5")
+
+    def test_admin_can_store_api_key_hidden_in_reads(self):
+        st, data = self.call(
+            "/api/settings", "POST", {"openai_api_key": "sk-demo-secret-123456"},
+            user="arena-admin", passwd="secret",
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(data["openai_api_key_configured"])
+        self.assertNotIn("sk-demo-secret-123456", json.dumps(data))
+        self.assertEqual(data["openai_api_key_source"], "local")
+
+    def test_participant_can_read_but_not_write_settings(self):
+        user, pw = self._participant()
+        st, _ = self.call("/api/settings", user=user, passwd=pw)
+        self.assertEqual(st, 200)  # 読み取りは可（実験画面では隠れているが害はない）
+        st, _ = self.call(
+            "/api/settings", "POST", {"provider": "ollama"}, user=user, passwd=pw
+        )
+        self.assertEqual(st, 403)
+        st, _ = self.call(
+            "/api/llm/test", "POST", {"provider": "ollama"}, user=user, passwd=pw
+        )
+        self.assertEqual(st, 403)

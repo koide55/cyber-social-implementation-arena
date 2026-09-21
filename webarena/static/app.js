@@ -80,8 +80,15 @@ const rubricMax = {
 // 締切前は順番待ちが深くなり、サーバが 503 を返すことがある。
 // 学生に押し直させると、そこで諦める人が出る。自動で待って出し直す。
 // 入口の種類。html 側で描画前に決めてある。
-const TRACK = document.documentElement.dataset.track === "lecture" ? "lecture" : "arena";
+const TRACK = ["lecture", "experiment"].includes(
+  document.documentElement.dataset.track
+)
+  ? document.documentElement.dataset.track
+  : "arena";
 const IS_LECTURE = TRACK === "lecture";
+const IS_EXPERIMENT = TRACK === "experiment";
+// 講義と実験は、モデルや難易度を利用者に触らせない（条件を揃える）。
+const IS_FIXED_TRACK = IS_LECTURE || IS_EXPERIMENT;
 
 const QUEUE_RETRY_LIMIT = 5;
 const QUEUE_RETRY_SECONDS = 20;
@@ -492,11 +499,18 @@ function renderSelectedScenario(scenario) {
 }
 
 function applyTrackLabels() {
-  if (!IS_LECTURE) return;
-  document.title = "理解度確認";
-  els.brandEyebrow.textContent = "コンピュータシステム通論";
-  els.brandTitle.textContent = "理解度確認";
-  els.scenarioSelectLabel.textContent = "回";
+  if (IS_LECTURE) {
+    document.title = "理解度確認";
+    els.brandEyebrow.textContent = "コンピュータシステム通論";
+    els.brandTitle.textContent = "理解度確認";
+    els.scenarioSelectLabel.textContent = "回";
+  }
+  if (IS_EXPERIMENT) {
+    document.title = "脅威モデリング AIインタビュー";
+    els.brandEyebrow.textContent = "Threat Modeling Study";
+    els.brandTitle.textContent = "脅威モデリング AIインタビュー";
+    els.scenarioSelectLabel.textContent = "インタビュー";
+  }
 }
 
 async function loadScenarios() {
@@ -506,7 +520,7 @@ async function loadScenarios() {
   state.scenarios = data.scenarios;
   state.categories = data.categories || [];
 
-  const defaultScenario = IS_LECTURE
+  const defaultScenario = IS_FIXED_TRACK
     ? state.scenarios[0]
     : state.scenarios.find((scenario) => scenario.id === data.default_scenario_id) ||
       state.scenarios[0];
@@ -529,7 +543,7 @@ async function loadScenarios() {
 async function startSession() {
   setBusy(true);
   try {
-    if (!IS_LECTURE && els.apiKeyInput.value.trim()) {
+    if (!IS_FIXED_TRACK && els.apiKeyInput.value.trim()) {
       await saveSettings({ quiet: true });
     }
     els.settingsStatus.textContent = "開始前接続テスト中";
@@ -541,7 +555,7 @@ async function startSession() {
         student_name: els.studentNameInput.value,
         // 講義の回はモデルも難易度も教員の設定に固定する。
         // サーバ側でも落としてあるので、ここは画面の都合。
-        ...(IS_LECTURE
+        ...(IS_FIXED_TRACK
           ? {}
           : {
               mode: els.modeSelect.value,
