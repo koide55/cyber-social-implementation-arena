@@ -24,7 +24,8 @@ cd ~/Documents/Playground/cyber-social-implementation-arena && tools/pack.sh
 ```
 
 `/tmp/arena.tgz` ができる。**講義シナリオ13本が入っていることをここで確かめる**
-（`.gitignore` してあるので `git clone` には入らない。正本は CompOutline 側）。
+（リポジトリに入ってはいるが、作るのは CompOutline 側なので、配置し忘れや
+消し込みが起きうる）。
 
 13本と出なければ、先に配置する。
 

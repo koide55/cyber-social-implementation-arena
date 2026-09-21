@@ -5,9 +5,9 @@
 #
 # 既定の出力先は /tmp/arena.tgz。
 #
-# git clone ではなく作業ディレクトリを固める。講義シナリオは arena 側で
-# .gitignore してあり（正本は CompOutline）、clone には入らないためである。
-# 代わりに、入っているべきものが入っているかをここで確かめる。
+# git clone ではなく作業ディレクトリを固める。手を入れた直後の状態を
+# そのまま運べるようにするためである。入っているべきものが入っているかは
+# ここで確かめる。
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -46,7 +46,7 @@ done
 lectures=$(tar tzf "$OUT" | grep -c 'webarena/data/scenarios/lec[0-9]*_.*\.json' || true)
 echo "  講義シナリオ: ${lectures}本"
 if [ "$lectures" -ne 13 ]; then
-  echo "  ✗ 13本あるはず。CompOutline から配置してください:" >&2
+  echo "  ✗ 13本あるはず。CompOutline から配置し直してください:" >&2
   echo "      ~/Documents/Playground/CompOutline/assessment/tools/install.sh $ROOT" >&2
   missing=1
 fi
